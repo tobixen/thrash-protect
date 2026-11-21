@@ -215,24 +215,6 @@ Partly addressed: `--oom-floor-pct` (default 5) adds a level trigger, and
 `--oom-floor-mem-pct` (default off) one on RAM alone once swap is exhausted.
 A box run with full swap on purpose has to set `--oom-floor-pct 0`.
 
-### OOM predictor observation window vs. the actual tick rate
-
-`MemoryExhaustionPredictor._find_observation_at` accepts an observation only
-within +/-window/2 of the target age, where the window derives from the
-*configured* interval.  Under load the loop does not run at the configured rate:
-during the second occurrence in
-[incident-2026-09-03-swap-exhaustion.md](incident-2026-09-03-swap-exhaustion.md)
-it managed 19 iterations in 51 seconds - 0.37/s against 2/s nominal - and every
-scale reported "no past observation" for the whole descent.  A tolerance that
-assumes the nominal rate goes blind exactly when it is needed.
-
-Options: scale the tolerance by the observed inter-tick spacing, or drop the
-fixed `_SCALES` in favour of fitting whatever observations actually exist, which
-is the direction the class docstring already wonders about.  Note also that the
-fast scale's 10 s horizon rejected an `eta=14s` projection one second before the
-OOM killer ran, and that `oom_low_pct` defaults to 100.0, so 2.0 % of resources
-remaining raises no alarm on its own.
-
 ### Parent Process Freezing / Job Control (GitHub #12)
 
 Suspending a child process causes side-effects for the parent sometimes (notably, bash job control and sudo).  Current workarounds exist (resuming session/group process IDs, freezing parent before child for bash/sudo), but a more general solution is needed.

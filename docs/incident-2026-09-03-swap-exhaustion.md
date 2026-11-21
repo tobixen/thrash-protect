@@ -351,13 +351,18 @@ In order of how much each would have mattered here:
    earlier draft was dropped rather than kept.
 2. **Predictor observation tolerance** - a tolerance defined as a fraction of the
    *nominal* window breaks when the actual tick rate collapses under load, which
-   is exactly when the predictor is needed.  Open, see [TODO.md](TODO.md).
+   is exactly when the predictor is needed.  Superseded: an OOM-driven
+   freeze no longer empties the observation history.  The 1 s and 5 s scales can
+   still go blind when ticks are slow or uneven, but the 60 s scale accepts
+   samples 30 to 90 s old, and on a steady decline it triggers at least as early
+   as the 1 s scale would have.
 3. **Not releasing OOM-driven freezes on a swap all-clear** - cost this event one
    full restart of the accumulation.  Installed: `--oom-hold-ticks`.
 4. **Escalating repeat-offender holds** - pid 2736924 was frozen 642 times over
    the day and 8 times in this event alone.  Installed:
    `--blacklist-escalation-cap`.
-5. **A level-sensitive predictor** - 2.0 % available should not be silent.  Open.
+5. **A level-sensitive predictor** - 2.0 % available should not be silent.
+   Installed: `--oom-floor-pct` (default 5).
 
 None of these change the standing condition: 8 GiB of swap, permanently full, on
 a box committing over 120 G.
