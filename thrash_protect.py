@@ -1090,7 +1090,8 @@ def detect_swap_storage_type() -> str | None:
     If any swap is on HDD, returns "hdd" (conservative).  zram reports
     rotational=0 but is compressed RAM; it is only reported as "zram" when no
     disk swap sits beside it, since both are counted in pswpin/pswpout and
-    cannot be told apart there.
+    cannot be told apart there.  A zram device that has written pages back to
+    its backing_dev counts as disk swap on that backing device.
     """
     try:
         with open("/proc/swaps") as f:
@@ -1107,9 +1108,14 @@ def detect_swap_storage_type() -> str | None:
             continue
         device = parts[0]
 
-        if zram_device_name(*parts[:2]):
-            found_zram = True
-            continue
+        name = zram_device_name(*parts[:2])
+        if name:
+            backing_dev = zram_writeback_dev(name)
+            if not backing_dev:
+                found_zram = True
+                continue
+            ## Pages written back to the backing device are on disk: disk swap
+            device = backing_dev
 
         rotational = _get_device_rotational(device)
         if rotational is None:
@@ -1132,6 +1138,33 @@ def zram_device_name(device: str, swap_type: str) -> str | None:
         return None
     name = os.path.basename(os.path.realpath(device))
     return name if re.fullmatch(r"zram\d+", name) else None
+
+
+def zram_writeback_dev(name: str) -> str | None:
+    """The backing device zram device `name` has pages written back to, or None.
+
+    A backing_dev alone puts nothing on disk: writeback is triggered from
+    userspace.  bd_count, the first field of bd_stat, is the data currently on
+    the backing device, in 4 KiB pages.  The answer is cached per device until
+    reprobe_swap_storage() clears it, as it is wanted on every tick.
+    """
+    cache = _tp.zram_writeback
+    if name not in cache:
+        cache[name] = _read_zram_writeback_dev(name)
+    return cache[name]
+
+
+def _read_zram_writeback_dev(name: str) -> str | None:
+    try:
+        with open(f"/sys/block/{name}/backing_dev") as f:
+            backing_dev = f.read().strip()
+        if not backing_dev or backing_dev == "none":
+            return None
+        with open(f"/sys/block/{name}/bd_stat") as f:
+            bd_count = int(f.read().split()[0])
+    except (OSError, IndexError, ValueError):
+        return None
+    return backing_dev if bd_count > 0 else None
 
 
 def _get_device_rotational(device: str) -> int | None:
@@ -1199,7 +1232,7 @@ def read_zram_swap() -> tuple[int, int, float] | None:
     The ratio is stored data over RAM actually used, overhead included, from
     /sys/block/<dev>/mm_stat, at least 1.  Until enough data is stored to
     measure it, ZRAM_DEFAULT_RATIO is used.  Returns None if no zram device is
-    swapping.
+    swapping.  zram devices with pages written back to disk are left out.
     """
     try:
         with open("/proc/swaps") as f:
@@ -1214,7 +1247,8 @@ def read_zram_swap() -> tuple[int, int, float] | None:
         if len(parts) < 4:
             continue
         name = zram_device_name(parts[0], parts[1])
-        if not name:
+        ## Pages written back are on disk: that is disk swap, not RAM.
+        if not name or zram_writeback_dev(name):
             continue
         found = True
         size += int(parts[2])
@@ -1569,21 +1603,21 @@ class config:
     pass
 
 
-def init_config(args: argparse.Namespace | None = None) -> None:
-    """Initialize the config namespace from all configuration sources.
+## Settings derived from the swap storage type, unless set explicitly.
+_STORAGE_DEPENDENT_KEYS = ("swap_page_threshold", "pgmajfault_scan_threshold", "oom_swap_weight", "pswp_weight")
+## How often (seconds) /proc/swaps is probed again for a changed storage type.
+SWAP_REPROBE_INTERVAL = 60.0
 
-    This should be called once at startup, after argument parsing.
+
+def storage_dependent_settings(
+    resolved_storage: str | None, base: dict[str, Any], explicitly_set: set[str]
+) -> dict[str, Any]:
+    """The settings of _STORAGE_DEPENDENT_KEYS for a storage type.
+
+    `base` holds their values before any storage adjustment, as loaded.
     """
-    if args is None:
-        # Create a minimal args namespace if none provided
-        args = argparse.Namespace()
-
-    cfg, explicitly_set = load_config(args)
-
+    cfg = dict(base)
     # SSD auto-detection: adjust swap_page_threshold if user didn't set it explicitly
-    resolved_storage = cfg["storage_type"]
-    if resolved_storage == "auto":
-        resolved_storage = detect_swap_storage_type()
     ## zram is compressed RAM, like zswap, so its pages get zswap's weight of 1
     ## and the same 512-page effective threshold.  An explicit threshold keeps
     ## the SSD weight below, as it was set with that weight in mind.
@@ -1618,6 +1652,54 @@ def init_config(args: argparse.Namespace | None = None) -> None:
             cfg["pswp_weight"] = 1.0
         else:
             cfg["pswp_weight"] = 8.0  # SSD or unknown
+    return cfg
+
+
+def reprobe_swap_storage() -> None:
+    """Probe /proc/swaps again and apply a changed storage type.
+
+    Swap enabled or disabled after startup - a `swapon` of zram after the
+    daemon started - would otherwise leave the weights and the predictor's
+    zram-awareness as they were at startup.  The zram writeback state is read
+    again too.  A failed probe (None) keeps the last known type: None would get
+    the HDD threshold with the SSD weight.
+    """
+    _tp.zram_writeback.clear()
+    predictor = _tp.memory_predictor
+    if predictor:
+        predictor.zram = read_zram_swap() is not None
+    if config.storage_type != "auto":
+        return
+    resolved_storage = detect_swap_storage_type()
+    if resolved_storage is None or resolved_storage == config._resolved_storage_type:
+        return
+    logging.info(f"swap storage type changed from {config._resolved_storage_type} to {resolved_storage}")
+    settings = storage_dependent_settings(resolved_storage, config._storage_base, config._explicitly_set)
+    for key, value in settings.items():
+        setattr(config, key, value)
+    if predictor:
+        predictor.swap_weight = config.oom_swap_weight
+
+
+def init_config(args: argparse.Namespace | None = None) -> None:
+    """Initialize the config namespace from all configuration sources.
+
+    This should be called once at startup, after argument parsing.
+    """
+    if args is None:
+        # Create a minimal args namespace if none provided
+        args = argparse.Namespace()
+
+    cfg, explicitly_set = load_config(args)
+    _tp.zram_writeback.clear()
+
+    ## Kept for reprobe_swap_storage(), which redoes the storage-dependent part.
+    cfg["_explicitly_set"] = explicitly_set
+    cfg["_storage_base"] = {key: cfg[key] for key in _STORAGE_DEPENDENT_KEYS}
+    resolved_storage = cfg["storage_type"]
+    if resolved_storage == "auto":
+        resolved_storage = detect_swap_storage_type()
+    cfg.update(storage_dependent_settings(resolved_storage, cfg["_storage_base"], explicitly_set))
 
     # Set all config values as attributes on the config class
     for key, value in cfg.items():
@@ -2833,6 +2915,10 @@ class ThrashProtectState:
         self._init_floor_state()
         ## Last time each periodic diagnostic heartbeat was written.
         self.diagnostic_heartbeats: dict[str, float] = {}
+        ## When /proc/swaps is next probed; init_config() probed it at startup.
+        self.next_swap_reprobe: float = time.monotonic() + SWAP_REPROBE_INTERVAL
+        ## zram device name -> backing device holding written-back pages, or None.
+        self.zram_writeback: dict[str, str | None] = {}
         # Lazily cached cgroup path for our own process.
         # Sentinel "_unset" distinguishes "not computed" from None (no cgroup).
         self._own_cgroup_path: str | None = "_unset"
@@ -2849,6 +2935,8 @@ class ThrashProtectState:
         self.memory_predictor = None
         self._init_floor_state()
         self.diagnostic_heartbeats = {}
+        self.next_swap_reprobe = time.monotonic() + SWAP_REPROBE_INTERVAL
+        self.zram_writeback = {}
         self._own_cgroup_path = "_unset"
 
     def _init_floor_state(self) -> None:
@@ -2861,6 +2949,17 @@ class ThrashProtectState:
         self.floor_backoff: int = 0
         ## Things said once per floor episode.
         self.floor_logged: set[str] = set()
+
+    def maybe_reprobe_swap_storage(self, now: float, busy: bool = False) -> None:
+        """Call reprobe_swap_storage() once SWAP_REPROBE_INTERVAL has passed (monotonic `now`).
+
+        Not while busy or while anything is frozen, so the thresholds do not
+        change in the middle of an episode; it is done on the next quiet tick.
+        """
+        if busy or self.frozen_items or now < self.next_swap_reprobe:
+            return
+        self.next_swap_reprobe = now + SWAP_REPROBE_INTERVAL
+        reprobe_swap_storage()
 
     def diagnostic_heartbeat_due(self, key: str, now: float, interval: float = 60.0) -> bool:
         """Whether a quiet diagnostic line for `key` should be written now.
@@ -3210,6 +3309,7 @@ class ThrashProtectState:
             ## _pick_unfreeze_item(), which the unfreeze gate above can now keep
             ## us out of for a whole storm - and then no entry would ever expire.
             self.freeze_blacklist.expire()
+            self.maybe_reprobe_swap_storage(time.monotonic(), busy)
 
             self.process_selector.update(prev, current)
 

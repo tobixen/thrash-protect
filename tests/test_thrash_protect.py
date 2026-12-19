@@ -1600,7 +1600,7 @@ class TestSwapStorageDetection:
     def test_detect_zram(self):
         """zram reports rotational=0 like an SSD, but it is compressed RAM."""
         proc_swaps = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/zram0\tpartition\t8388604\t\t0\t\t100\n"
-        with patch("builtins.open", return_value=StringIO(proc_swaps)):
+        with self._fake_files({"/proc/swaps": proc_swaps}):
             with patch("thrash_protect._get_device_rotational", return_value=0):
                 assert _real_detect_swap_storage_type() == "zram"
 
@@ -1611,7 +1611,7 @@ class TestSwapStorageDetection:
             "/dev/zram0\tpartition\t8388604\t\t0\t\t100\n"
             "/dev/sda2\tpartition\t8388604\t\t0\t\t-2\n"
         )
-        with patch("builtins.open", return_value=StringIO(proc_swaps)):
+        with self._fake_files({"/proc/swaps": proc_swaps}):
             with patch("thrash_protect._get_device_rotational", return_value=0):
                 assert _real_detect_swap_storage_type() == "ssd"
 
@@ -1622,7 +1622,7 @@ class TestSwapStorageDetection:
             "/dev/sdb1\tpartition\t4194304\t\t0\t\t-1\n"
         )
         rotational_values = {"/dev/zram0": 0, "/dev/sdb1": 1}
-        with patch("builtins.open", return_value=StringIO(proc_swaps)):
+        with self._fake_files({"/proc/swaps": proc_swaps}):
             with patch("thrash_protect._get_device_rotational", side_effect=rotational_values.get):
                 assert _real_detect_swap_storage_type() == "hdd"
 
@@ -1634,7 +1634,7 @@ class TestSwapStorageDetection:
             "/swap.img\tfile\t\t2097148\t\t0\t\t-2\n"
         )
         rotational_values = {"/dev/zram0": 0}
-        with patch("builtins.open", return_value=StringIO(proc_swaps)):
+        with self._fake_files({"/proc/swaps": proc_swaps}):
             with patch("thrash_protect._get_device_rotational", side_effect=rotational_values.get):
                 assert _real_detect_swap_storage_type() == "ssd"
 
@@ -1643,6 +1643,183 @@ class TestSwapStorageDetection:
         with patch("builtins.open", return_value=StringIO(proc_swaps)):
             with patch("thrash_protect._get_device_rotational", return_value=None):
                 assert _real_detect_swap_storage_type() is None
+
+    @staticmethod
+    def _fake_files(files):
+        def fake_open(path, *args, **kwargs):
+            if path in files:
+                return StringIO(files[path])
+            raise FileNotFoundError(path)
+
+        return patch("builtins.open", side_effect=fake_open)
+
+    SWAPS_ZRAM = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/zram0\tpartition\t8388604\t\t0\t\t100\n"
+
+    def test_detect_zram_without_writeback_is_zram(self):
+        files = {"/proc/swaps": self.SWAPS_ZRAM, "/sys/block/zram0/backing_dev": "none\n"}
+        with self._fake_files(files):
+            with patch("thrash_protect._get_device_rotational", return_value=0):
+                assert _real_detect_swap_storage_type() == "zram"
+
+    ## bd_stat: bd_count bd_reads bd_writes, in 4 KiB pages
+    WRITTEN_BACK = {"/sys/block/zram0/backing_dev": "/dev/sdb1\n", "/sys/block/zram0/bd_stat": "128 3 128\n"}
+
+    def test_detect_zram_with_backing_dev_but_nothing_written_back_is_zram(self):
+        """Writeback is triggered from userspace: a backing_dev alone puts nothing on disk."""
+        files = {
+            "/proc/swaps": self.SWAPS_ZRAM,
+            "/sys/block/zram0/backing_dev": "/dev/sdb1\n",
+            "/sys/block/zram0/bd_stat": "0 0 0\n",
+        }
+        with self._fake_files(files):
+            with patch("thrash_protect._get_device_rotational", return_value=1):
+                assert _real_detect_swap_storage_type() == "zram"
+
+    def test_detect_zram_with_backing_dev_without_bd_stat_is_zram(self):
+        files = {"/proc/swaps": self.SWAPS_ZRAM, "/sys/block/zram0/backing_dev": "/dev/sdb1\n"}
+        with self._fake_files(files):
+            with patch("thrash_protect._get_device_rotational", return_value=1):
+                assert _real_detect_swap_storage_type() == "zram"
+
+    def test_detect_zram_with_ssd_backing_dev_is_ssd(self):
+        """Pages written back to the backing device are on disk."""
+        files = {"/proc/swaps": self.SWAPS_ZRAM, **self.WRITTEN_BACK}
+        rotational = {"/dev/zram0": 0, "/dev/sdb1": 0}
+        with self._fake_files(files):
+            with patch("thrash_protect._get_device_rotational", side_effect=rotational.get):
+                assert _real_detect_swap_storage_type() == "ssd"
+
+    def test_detect_zram_with_hdd_backing_dev_is_hdd(self):
+        files = {"/proc/swaps": self.SWAPS_ZRAM, **self.WRITTEN_BACK}
+        rotational = {"/dev/zram0": 0, "/dev/sdb1": 1}
+        with self._fake_files(files):
+            with patch("thrash_protect._get_device_rotational", side_effect=rotational.get):
+                assert _real_detect_swap_storage_type() == "hdd"
+
+    def test_detect_zram_with_unresolvable_backing_dev_is_not_zram(self):
+        """Unknown disk, like a lone swap file: None."""
+        files = {"/proc/swaps": self.SWAPS_ZRAM, **self.WRITTEN_BACK, "/sys/block/zram0/backing_dev": "/dev/loop0\n"}
+        rotational = {"/dev/zram0": 0}
+        with self._fake_files(files):
+            with patch("thrash_protect._get_device_rotational", side_effect=rotational.get):
+                assert _real_detect_swap_storage_type() is None
+
+    def test_reprobe_picks_up_zram_enabled_after_startup(self):
+        """A swapon of zram after the daemon started left the SSD weights in place."""
+        with patch("thrash_protect.detect_swap_storage_type", return_value="ssd"):
+            thrash_protect.init_config(argparse.Namespace(config=None))
+        assert thrash_protect.config.pswp_weight == 8.0
+        assert thrash_protect._tp.memory_predictor.zram is False
+        with patch("thrash_protect.detect_swap_storage_type", return_value="zram"):
+            with patch("thrash_protect.read_zram_swap", return_value=(8388604, 0, 2.0)):
+                thrash_protect.reprobe_swap_storage()
+        assert thrash_protect.config._resolved_storage_type == "zram"
+        assert thrash_protect.config.pswp_weight == 1.0
+        assert thrash_protect.config.swap_page_threshold == 512
+        assert thrash_protect.config.pgmajfault_scan_threshold == 512 * 4
+        assert thrash_protect._tp.memory_predictor.zram is True
+
+    def test_reprobe_back_to_hdd_restores_weights(self):
+        with patch("thrash_protect.detect_swap_storage_type", return_value="zram"):
+            with patch("thrash_protect.read_zram_swap", return_value=(8388604, 0, 2.0)):
+                thrash_protect.init_config(argparse.Namespace(config=None))
+        with patch("thrash_protect.detect_swap_storage_type", return_value="hdd"):
+            thrash_protect.reprobe_swap_storage()
+        assert thrash_protect.config.pswp_weight == 128.0
+        assert thrash_protect.config.swap_page_threshold == 4
+        assert thrash_protect.config.oom_swap_weight == 4.0
+        assert thrash_protect._tp.memory_predictor.swap_weight == 4.0
+        assert thrash_protect._tp.memory_predictor.zram is False
+
+    def test_reprobe_keeps_explicit_settings(self):
+        args = argparse.Namespace(config=None, swap_page_threshold=16, pswp_weight=3.0, oom_swap_weight=1.5)
+        with patch("thrash_protect.detect_swap_storage_type", return_value="ssd"):
+            thrash_protect.init_config(args)
+        with patch("thrash_protect.detect_swap_storage_type", return_value="hdd"):
+            thrash_protect.reprobe_swap_storage()
+        assert thrash_protect.config.swap_page_threshold == 16
+        assert thrash_protect.config.pswp_weight == 3.0
+        assert thrash_protect.config.oom_swap_weight == 1.5
+        assert thrash_protect._tp.memory_predictor.swap_weight == 1.5
+
+    def test_reprobe_keeps_explicit_storage_type(self):
+        thrash_protect.init_config(argparse.Namespace(config=None, storage_type="ssd"))
+        with patch("thrash_protect.detect_swap_storage_type", return_value="zram") as detect:
+            thrash_protect.reprobe_swap_storage()
+        detect.assert_not_called()
+        assert thrash_protect.config.pswp_weight == 8.0
+
+    def test_reprobe_to_none_keeps_the_last_known_type(self):
+        """None (a swapoff, a failed read) would get the HDD threshold with the SSD weight."""
+        with patch("thrash_protect.detect_swap_storage_type", return_value="ssd"):
+            thrash_protect.init_config(argparse.Namespace(config=None))
+        with patch("thrash_protect.detect_swap_storage_type", return_value=None):
+            thrash_protect.reprobe_swap_storage()
+        assert thrash_protect.config._resolved_storage_type == "ssd"
+        assert thrash_protect.config.swap_page_threshold == 64
+        assert thrash_protect.config.pswp_weight == 8.0
+
+    def test_reprobe_updates_predictor_zram_with_explicit_storage_type(self):
+        thrash_protect.init_config(argparse.Namespace(config=None, storage_type="ssd"))
+        assert thrash_protect._tp.memory_predictor.zram is False
+        with patch("thrash_protect.read_zram_swap", return_value=(8388604, 0, 2.0)):
+            thrash_protect.reprobe_swap_storage()
+        assert thrash_protect._tp.memory_predictor.zram is True
+        assert thrash_protect.config.pswp_weight == 8.0
+
+    def test_writeback_state_is_cached_until_reprobe(self):
+        """bd_stat is read once per device, not on every tick; a reprobe reads it again."""
+        files = {
+            "/proc/swaps": self.SWAPS_ZRAM,
+            "/sys/block/zram0/mm_stat": "0 0 0 0 0 0 0 0 0\n",
+            "/sys/block/zram0/backing_dev": "/dev/sdb1\n",
+            "/sys/block/zram0/bd_stat": "0 0 0\n",
+        }
+        opened = []
+
+        def fake_open(path, *args, **kwargs):
+            opened.append(path)
+            if path in files:
+                return StringIO(files[path])
+            raise FileNotFoundError(path)
+
+        thrash_protect.init_config(argparse.Namespace(config=None))
+        with patch("builtins.open", side_effect=fake_open):
+            assert _real_read_zram_swap() is not None
+            assert _real_read_zram_swap() is not None
+            assert opened.count("/sys/block/zram0/bd_stat") == 1
+            files["/sys/block/zram0/bd_stat"] = "128 0 128\n"
+            with patch("thrash_protect.read_zram_swap", side_effect=_real_read_zram_swap):
+                thrash_protect.reprobe_swap_storage()
+            assert _real_read_zram_swap() is None
+            assert opened.count("/sys/block/zram0/bd_stat") == 2
+
+    def test_reprobe_waits_while_busy_or_frozen(self):
+        """Thresholds must not change in the middle of an episode."""
+        thrash_protect.init_config(argparse.Namespace(config=None))
+        tp = thrash_protect._tp
+        tp.next_swap_reprobe = 1000.0
+        with patch("thrash_protect.reprobe_swap_storage") as reprobe:
+            tp.maybe_reprobe_swap_storage(1000.0, busy=True)
+            tp.frozen_items.append(("sigstop", (4194400,)))
+            tp.maybe_reprobe_swap_storage(1001.0)
+            assert reprobe.call_count == 0
+            tp.frozen_items.clear()
+            tp.maybe_reprobe_swap_storage(1002.0)
+            assert reprobe.call_count == 1
+
+    def test_reprobe_is_periodic(self):
+        thrash_protect.init_config(argparse.Namespace(config=None))
+        tp = thrash_protect._tp
+        tp.next_swap_reprobe = 1000.0
+        with patch("thrash_protect.reprobe_swap_storage") as reprobe:
+            tp.maybe_reprobe_swap_storage(999.0)
+            assert reprobe.call_count == 0
+            tp.maybe_reprobe_swap_storage(1000.0)
+            tp.maybe_reprobe_swap_storage(1000.0 + thrash_protect.SWAP_REPROBE_INTERVAL - 1)
+            assert reprobe.call_count == 1
+            tp.maybe_reprobe_swap_storage(1000.0 + thrash_protect.SWAP_REPROBE_INTERVAL)
+            assert reprobe.call_count == 2
 
     def test_zram_weighted_like_zswap(self):
         """zram pages are counted once, like zswap pages, at the same 512-page trigger level."""
@@ -3186,6 +3363,12 @@ class TestOOMHoldMainLoop:
                 pass
         return tp.freeze_something, tp.unfreeze_something, holds
 
+    def test_swap_reprobe_runs_on_quiet_ticks_only(self):
+        with patch("thrash_protect.reprobe_swap_storage") as reprobe:
+            with patch("thrash_protect.SWAP_REPROBE_INTERVAL", 0.0):
+                self._drive(script=[(True, 0), (True, 0), (False, 0)], oom_script=[])
+        assert reprobe.call_count == 1
+
     def test_oom_freeze_is_not_released_on_the_next_quiet_tick(self):
         """The 2026-09-07 failure: predict, freeze, then a quiet tick released it."""
         freeze, unfreeze, _ = self._drive(
@@ -3685,6 +3868,28 @@ class TestZramAwarePredictor:
         }
         with self._fake_files(files):
             assert _real_read_zram_swap() == (8388604, 512 * 1024, 1.0)
+
+    def test_read_zram_swap_ignores_zram_with_writeback(self):
+        """A zram device that has written pages back to disk is disk swap, weighted as such."""
+        files = {
+            "/proc/swaps": self.SWAPS_ZRAM % 0,
+            "/sys/block/zram0/mm_stat": "0 0 0 0 0 0 0 0 0\n",
+            "/sys/block/zram0/backing_dev": "/dev/sdb1\n",
+            "/sys/block/zram0/bd_stat": "128 3 128\n",
+        }
+        with self._fake_files(files):
+            assert _real_read_zram_swap() is None
+
+    def test_read_zram_swap_counts_zram_with_idle_backing_dev(self):
+        """A backing_dev nothing has been written back to: the pages are all in RAM."""
+        files = {
+            "/proc/swaps": self.SWAPS_ZRAM % 0,
+            "/sys/block/zram0/mm_stat": "0 0 0 0 0 0 0 0 0\n",
+            "/sys/block/zram0/backing_dev": "/dev/sdb1\n",
+            "/sys/block/zram0/bd_stat": "0 0 0\n",
+        }
+        with self._fake_files(files):
+            assert _real_read_zram_swap() == (8388604, 0, 2.0)
 
     def test_read_zram_swap_ignores_swapfile_named_zram(self):
         files = {"/proc/swaps": "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/var/zram0\tfile\t2097148\t0\t-2\n"}

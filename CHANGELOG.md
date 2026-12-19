@@ -111,7 +111,11 @@ recognised as its own storage type (`--storage-type zram`) and counted like
 zswap.  A zram device that shares the box with disk swap still gets the disk
 weighting, as the kernel counts both in the same counters, and so does an
 explicitly configured `swap_page_threshold`, which was chosen with that
-weighting in mind.
+weighting in mind.  So does a zram device once it has written pages back to
+its `backing_dev` (writeback is triggered from userspace; `bd_stat` shows
+what is on the disk).  The storage type is probed again once a minute, when
+nothing is frozen, so zram swap enabled after thrash-protect started is
+picked up.
 
 The example configuration files set `swap_page_threshold = 4`, the HDD value,
 so a copy of them in `/etc` defeated the SSD auto-detection: on an SSD it

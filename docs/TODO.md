@@ -63,15 +63,21 @@ It should be considered if those ideas are sane, and the details should be flesh
 
 SSD auto-detection was implemented in v1.1.  zram is now detected as its own storage type and weighted like zswap.  The OOM predictor counts zram's free space only for the RAM it can save, using the live compression ratio.  Whether thrash-protect helps once zram is actually full is untested.
 
-Known gaps:
+Known gaps, both closed:
 
-* The storage type and zram-awareness are decided once, at startup.  zram
-  swap enabled later (a `swapon` after the daemon, unit ordering - the unit
-  has no `After=swap.target`) leaves the SSD weights and a predictor that
-  counts zram as disk.  Re-probe /proc/swaps periodically.
-* zram writeback (`CONFIG_ZRAM_WRITEBACK` with a `backing_dev`) sends zram
-  pages to disk, yet they are weighted and counted as compressed RAM.
-  Treat `/sys/block/zramN/backing_dev` other than `none` as disk.
+* ~~The storage type and zram-awareness are decided once, at startup.~~
+  /proc/swaps is now probed again once a minute (`SWAP_REPROBE_INTERVAL`),
+  except while busy or while anything is frozen, so zram swap enabled after
+  the daemon started is picked up.  Settings given explicitly, including
+  `--storage-type`, are left alone, and a failed probe keeps the last known
+  type.
+* ~~zram writeback sends zram pages to disk, yet they are weighted and
+  counted as compressed RAM.~~  Writeback is triggered from userspace, so a
+  `backing_dev` alone puts nothing on disk.  A zram device whose
+  `/sys/block/zramN/bd_stat` shows pages on the backing device now counts as
+  disk swap on that device, both in detection and in the OOM predictor.
+  It is all or nothing: a device with a few pages written back is weighted
+  as disk.
 
 ### ~~Use /proc/pressure for Thrash Detection (GitHub #28)~~ ✅ Done
 

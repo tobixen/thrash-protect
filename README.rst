@@ -132,13 +132,15 @@ Drawbacks and problems
 - The tool was originally written for magnetic disks.  SSDs are
   magnitudes faster, so "thrashing" to an SSD does not hurt as much as
   thrashing to a spinning disk.  The swap storage type is now detected
-  at startup (``--storage-type``, default ``auto``) and the thresholds
+  at startup and once a minute after that (``--storage-type``, default
+  ``auto``) and the thresholds
   are adjusted accordingly: disk swap pages count 128 times (HDD) or 8
   times (SSD) as much as pages compressed into zswap.  zram is
   compressed RAM just like zswap, and its pages are counted at zswap's
   weight when it is the only swap device.  When zram shares the box
   with a disk swap device the two cannot be told apart in the kernel
-  counters, and the disk weighting is used.  Whether thrash-protect
+  counters, and the disk weighting is used.  So is a zram device once
+  it has written pages back to its ``backing_dev``.  Whether thrash-protect
   pays off on zram-only systems is still being evaluated (GitHub issue
   #27) - zram fills up and then pushes the kernel into evicting file
   pages, which can freeze a box just as badly.
