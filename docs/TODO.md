@@ -6,9 +6,9 @@ Background reading:
 [incident-2026-08-09-io-starvation.md](incident-2026-08-09-io-starvation.md) —
 a real false positive where IO starvation, not memory shortage, drove the
 trigger; several items below come from it.  Fixes 1–3 from that document (PSI
-swap floor, anon/file refault weighting, IO-pressure veto) are implemented;
-4–7 are still open, and fix 4 is the pgid rollup described under Fork Bomb
-Protection below.
+swap floor, anon/file refault weighting, IO-pressure veto) are implemented,
+fix 4 (the pgid rollup described under Fork Bomb Protection below) in part;
+5–7 are still open.
 
 [incident-2026-09-03-swap-exhaustion.md](incident-2026-09-03-swap-exhaustion.md) —
 the mirror-image case: a hard freeze with swap 100 % full, where the tool
@@ -137,6 +137,26 @@ Aggregating `/proc/<pid>/io:read_bytes` and fault counters by pgid/session/cgrou
 would serve #39, #12 and that case at once.  See
 [incident-2026-08-09-io-starvation.md](incident-2026-08-09-io-starvation.md),
 fix 4.
+
+**Partly done:** `ProcessGroupProcessSelector` (`--pgroup-share`) rolls major
+faults, reaped children's included, up by pgid and freezes the whole group
+when it caused most of them.  Still open:
+
+* `read_bytes` is not counted, nor sessions or cgroups.  Reading
+  `/proc/*/io` doubles the files read per scan, in a daemon already
+  criticised for adding to the IO load it reacts to.
+* Faults of a reaped child that no sample saw count for its parent's group,
+  also when the child had a group of its own.  Those up to the last sample
+  are taken off the parent's count again, but only the parent the child had
+  then; a child reparented since is still counted twice, by its reaper.
+* A group refrozen later (`LastFrozenProcessSelector`, the blacklist) is the
+  stored pid list, less members that have left the group: workers started
+  since are not added.  The stopped parents cannot start more, and one still
+  running is found by the next group scan.
+* Only a process group as a whole is frozen; the long-quantum and
+  round-robin parts of the incident document's concentration test are not
+  built.
+* Not yet tried against a real respawning job.
 
 ### Victim choice when the box re-clogs seconds after every resume
 

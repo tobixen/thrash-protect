@@ -225,6 +225,7 @@ CONFIG_SCHEMA = {
     "oom_hold_ticks": (int, "THRASH_PROTECT_OOM_HOLD_TICKS", ["oom-hold-ticks"]),
     "fork_bomb_threshold": (int, "THRASH_PROTECT_FORK_BOMB_THRESHOLD", ["fork-bomb-threshold"]),
     "fork_bomb_hold": (float, "THRASH_PROTECT_FORK_BOMB_HOLD", ["fork-bomb-hold"]),
+    "pgroup_share": (float, "THRASH_PROTECT_PGROUP_SHARE", ["pgroup-share"]),
 }
 
 
@@ -349,6 +350,7 @@ def get_defaults() -> dict[str, Any]:
         "oom_hold_ticks": 4,  # Ticks an OOM-driven freeze is held despite quiet swap
         "fork_bomb_threshold": 300,  # Same-name process family size treated as a fork bomb; 0 disables
         "fork_bomb_hold": 60.0,  # Seconds a frozen fork bomb stays frozen
+        "pgroup_share": 50.0,  # % of major faults that makes a process group the victim; 0 disables
     }
 
 
@@ -778,6 +780,16 @@ Example usage:
         metavar="SECONDS",
         help="Keep a frozen fork bomb frozen this long, whatever the memory situation (default: 60)",
     )
+    p.add_argument(
+        "--pgroup-share",
+        dest="pgroup_share",
+        type=float,
+        metavar="PCT",
+        help="Suspend a whole process group when it caused more than PCT %% of the major page faults "
+        "since the previous sample, its exited children included.  A group holding a whitelisted "
+        "process counts its faults divided by --whitelist-score-divider; the blacklist only ranks "
+        "groups above PCT.  0 disables (default: 50)",
+    )
 
     return p
 
@@ -886,6 +898,9 @@ def normalize_pids(pids: tuple[int, ...] | list[int] | int | None) -> tuple[int,
         return ()
     if not hasattr(pids, "__iter__") or isinstance(pids, str):
         return (pids,)
+    if isinstance(pids, ProcessGroupPids):
+        ## keeps the pacing information
+        return pids
     return tuple(pids)
 
 
@@ -907,6 +922,18 @@ def _is_jobctrl_chain(pids: tuple[int, ...] | list[int]) -> bool:
     with its shell parents, so job control sees them in order.  A fork bomb
     item is longer than any such chain, and pacing it would block the loop."""
     return 1 < len(pids) <= MAX_JOBCTRL_CHAIN + 1
+
+
+def _paced_count(pids: tuple[int, ...] | list[int]) -> int:
+    """How many of pids, from the front, are paced when frozen or resumed.
+
+    A process group item paces only the shells above the group.  Its
+    members can be frozen in one go, and pacing each of them would stall
+    the main loop long enough for check_delay() to take it for thrashing.
+    """
+    if isinstance(pids, ProcessGroupPids):
+        return pids.paced
+    return len(pids) if _is_jobctrl_chain(pids) else 0
 
 
 def stop_descendants(pids: tuple[int, ...]) -> list[int]:
@@ -2074,7 +2101,9 @@ class ProcessSelector:
                 return True
         return False
 
-    procstat = namedtuple("procstat", ("cmd", "state", "majflt", "ppid"))
+    ## pgrp and cmajflt (major faults of reaped children) are only used by
+    ## ProcessGroupProcessSelector
+    procstat = namedtuple("procstat", ("cmd", "state", "majflt", "ppid", "pgrp", "cmajflt"), defaults=(0, 0))
 
     def readStat(self, sfn: int | str) -> ProcessSelector.procstat | None:
         try:
@@ -2097,7 +2126,7 @@ class ProcessSelector:
             stats_tx = stats_tx[1].rsplit(")", 1)
             stats.append(stats_tx[0])
             stats.extend(stats_tx[1].split(" ")[1:])
-        return self.procstat(stats[1], stats[2], int(stats[11]), int(stats[3]))
+        return self.procstat(stats[1], stats[2], int(stats[11]), int(stats[3]), int(stats[4]), int(stats[12]))
 
     def checkParents(self, pid: int, ppid: int | None = None) -> tuple[int, ...]:
         """
@@ -2211,7 +2240,7 @@ class LastFrozenProcessSelector(ProcessSelector):
         """
         If a process was just resumed and the system start thrashing again, it would probably be smart to freeze that process again.  This is also a very cheap operation
         """
-        logging.debug("last unfrozen_pid is %s" % self.last_unfrozen_pid)
+        logging.debug("last unfrozen_pid is %s", self.last_unfrozen_pid)
         if self.last_unfrozen_pid and time.time() - self.last_unfrozen_time > self.calm_period:
             logging.debug("last unfrozen_pid was resumed more than %ss ago - choosing afresh" % self.calm_period)
             self.last_unfrozen_pid = None
@@ -2219,10 +2248,13 @@ class LastFrozenProcessSelector(ProcessSelector):
         if self.last_unfrozen_pid in get_all_frozen_pids():
             logging.debug("last unfrozen_pid is already frozen")
             return None
-        logging.debug("last unfrozen process return - selected pid: %s" % self.last_unfrozen_pid)
+        logging.debug("last unfrozen process return - selected pid: %s", self.last_unfrozen_pid)
 
         ## it may have exited already, in that case we should purge the record
         if self.last_unfrozen_pid and not [True for x in self.last_unfrozen_pid if self.readStat(x)]:
+            self.last_unfrozen_pid = None
+        ## a group has ended when no member is left, whatever its shells do
+        if isinstance(self.last_unfrozen_pid, ProcessGroupPids) and not signal_targets(self.last_unfrozen_pid):
             self.last_unfrozen_pid = None
 
         return self.last_unfrozen_pid
@@ -2241,6 +2273,9 @@ class BlacklistProcessSelector(ProcessSelector):
 
     def scan(self) -> tuple[int, ...] | None:
         for pids in list(self.blacklist.entries.keys()):
+            ## a group has ended when no member is left, whatever its shells do
+            if isinstance(pids, ProcessGroupPids) and not signal_targets(pids):
+                continue
             # Check if any PID in the tuple is alive
             alive = False
             for pid in pids:
@@ -2595,6 +2630,229 @@ class ForkBombProcessSelector(ProcessSelector):
         return ForkBombPids(leaves)
 
 
+class ProcessGroupPids(tuple):
+    """Pids selected by ProcessGroupProcessSelector: the job-control shells
+    above process group `pgid`, then its members, parents first.  Only the
+    first `paced` of them - the shells - are paced when frozen or resumed.
+    A member whose pid no longer belongs to `pgid` is not signalled, see
+    signal_targets()."""
+
+    paced: int = 0
+    pgid: int = 0
+
+
+def signal_targets(pids: tuple[int, ...]) -> tuple[int, ...]:
+    """The pids of a frozen item that are to be signalled now.
+
+    A process group item may be refrozen or resumed long after it was
+    selected.  By then a member may have exited and its pid been reused by
+    an unrelated process, so only members still in the group are kept.
+    The shells above the group are kept as they are.  If no member is left,
+    nothing is.
+    """
+    if not isinstance(pids, ProcessGroupPids) or not pids.pgid:
+        return pids
+    reader = ProcessSelector()
+    members = []
+    for pid in pids[pids.paced :]:
+        stats = reader.readStat(pid)
+        if stats and stats.pgrp == pids.pgid:
+            members.append(pid)
+    ret = ProcessGroupPids(pids[: pids.paced] + tuple(members) if members else ())
+    ret.paced = pids.paced if members else 0
+    ret.pgid = pids.pgid
+    return ret
+
+
+## A fault sample older than this says nothing about the current episode;
+## ProcessGroupProcessSelector takes a fresh one instead of choosing on it.
+PGROUP_SAMPLE_MAX_AGE = 60.0
+
+
+class ProcessGroupProcessSelector(ProcessSelector):
+    """
+    Selects a whole process group that causes most of the major page faults.
+
+    The per-pid selectors lose against a job that respawns its workers:
+    `find / | xargs -n100 grep` starts a new grep every 100 files, so the
+    worst faulter at any moment is a process that exits before it can be
+    signalled, and the selectors fall through to whatever long-lived
+    process they can catch.  This selector adds up, per process group, the
+    major faults since its previous sample of every member, and those of
+    children the members have reaped (`cmajflt` in /proc/<pid>/stat), so
+    the faults of a grep that is gone still count for the job.  A child
+    seen in the previous sample has had its faults up to then counted for
+    its own group already, so those are taken off its parent's again.
+
+    It only acts when demand is concentrated: one group must account for
+    more than `pgroup_share` percent of all the faults on the box.  If no
+    group does, demand is spread out, and the other selectors pick one
+    process at a time as before.  The group's members are then frozen
+    parents first, so the respawning parent cannot start a new worker
+    behind the freeze, and with the job-control shells above the group, as
+    checkParents() does for a single process.
+
+    The share is of raw fault counts, so the blacklist multiplier cannot
+    lift a minor faulter over it; it only ranks the groups that pass.  A
+    group with a whitelisted member, such as the window manager, is not
+    ineligible, but its faults are divided by whitelist_score_divider, for
+    the share and the ranking alike: at the default 50 % it must cause 64
+    times as many faults as everything else together.
+
+    A short-lived child that was never sampled counts for its parent's
+    group even when it ran in a group of its own, and so does a child the
+    last-known parent of which did not reap it.  The selector samples on
+    every tick of a cooldown, and on a burst of major faults, so that the
+    scan after a re-clog has a recent sample to compare with.  A scan
+    without a sample at most PGROUP_SAMPLE_MAX_AGE seconds old only takes
+    one.
+    """
+
+    def __init__(self) -> None:
+        ## pid -> (ppid, majflt + cmajflt) at the last sample
+        self.faults_by_pid: dict[int, tuple[int, int]] = {}
+        self.sampled_at: float | None = None
+        ## whether scan() has sampled since the last update(), in which case
+        ## update() leaves it for this tick
+        self.scanned: bool = False
+        self.cooldown_counter: int = 0
+
+    def update(self, prev: SystemState, cur: SystemState) -> None:
+        self.cooldown_counter = cur.cooldown_counter
+        scanned, self.scanned = self.scanned, False
+        if scanned or config.pgroup_share <= 0:
+            return
+        surge = (
+            cur.pagefaults is not None
+            and prev.pagefaults is not None
+            and cur.pagefaults - prev.pagefaults > config.pgmajfault_scan_threshold
+        )
+        if cur.cooldown_counter > 0 or surge:
+            self._sample()
+
+    def _sample(self) -> tuple[dict[int, list[tuple[int, ProcessSelector.procstat]]], dict[int, int], int, bool]:
+        """Read every process and compare with the previous sample.
+
+        Returns the members per group, the new faults per group, the total
+        of new faults, and whether the previous sample was fresh enough to
+        compare with.
+        """
+        now = time.monotonic()
+        previous = self.faults_by_pid
+        fresh = self.sampled_at is not None and 0 <= now - self.sampled_at <= PGROUP_SAMPLE_MAX_AGE
+
+        faults: dict[int, tuple[int, int]] = {}
+        delta: dict[int, int] = {}
+        procs: dict[int, ProcessSelector.procstat] = {}
+        for fn in glob.glob("/proc/*/stat"):
+            try:
+                pid = int(fn.split("/")[2])
+            except ValueError:
+                continue
+            stats = self.readStat(fn)
+            if not stats or self._is_kernel_thread(pid, stats):
+                continue
+            procs[pid] = stats
+            faults[pid] = (stats.ppid, stats.majflt + stats.cmajflt)
+            delta[pid] = faults[pid][1] - previous.get(pid, (0, 0))[1]
+        ## A sampled child that is gone now has been reaped, and its faults
+        ## - those of its whole life - went into its parent's cmajflt.  The
+        ## ones up to the previous sample were counted for the child then.
+        for pid, (ppid, counted) in previous.items():
+            if pid not in faults and ppid in delta:
+                delta[ppid] -= counted
+        self.faults_by_pid = faults
+        self.sampled_at = now
+
+        groups: dict[int, list[tuple[int, ProcessSelector.procstat]]] = {}
+        group_faults: dict[int, int] = {}
+        total = 0
+        for pid, stats in procs.items():
+            d = max(0, delta[pid])
+            total += d
+            groups.setdefault(stats.pgrp, []).append((pid, stats))
+            group_faults[stats.pgrp] = group_faults.get(stats.pgrp, 0) + d
+        return groups, group_faults, total, fresh
+
+    def scan(self) -> ProcessGroupPids | None:
+        share = config.pgroup_share
+        if share <= 0:
+            return None
+        groups, group_faults, total, fresh = self._sample()
+        self.scanned = True
+        if not fresh:
+            logging.debug("process group scan: sample taken, nothing selected")
+            return None
+        if not total:
+            return None
+
+        own = (getpid(), getppid())
+        ## (rank, weighted faults) of each group above the share
+        passing: dict[int, tuple[float, float]] = {}
+        for pgrp, members in groups.items():
+            raw = group_faults[pgrp]
+            if pgrp <= 0 or not raw:
+                continue
+            if any(pid in own or self._never_freeze(pid, stats) for pid, stats in members):
+                continue
+            weighted = float(raw)
+            ## A whitelisted member (the window manager, the session) weights
+            ## the whole group down.  Job-control shells don't count: they are
+            ## whitelisted, but `bash script.sh` or `sh -c` is a job like any.
+            if any(
+                stats.cmd in config.cmd_whitelist and stats.cmd.lstrip("-") not in config.cmd_jobctrllist
+                for _, stats in members
+            ):
+                weighted /= config.whitelist_score_divider
+            ## the rest of the box is not reweighted for this group's sake
+            if weighted * 100 <= share * (weighted + total - raw):
+                continue
+            ## same floor as PageFaultingProcessSelector
+            if weighted <= 4.0 / (self.cooldown_counter + 1.0):
+                continue
+            rank = weighted
+            if any(stats.cmd in config.cmd_blacklist for _, stats in members):
+                rank *= config.blacklist_score_multiplier
+            passing[pgrp] = (rank, weighted)
+        if not passing:
+            logging.debug("process group scan: no group above %s%% of %d faults" % (share, total))
+            return None
+        pgrp = max(passing, key=lambda g: passing[g][0])
+
+        procs = {pid: stats for pid, stats in groups[pgrp] if stats.state not in ("Z", "X")}
+
+        def depth(pid: int) -> int:
+            d = 0
+            seen = {pid}
+            while procs[pid].ppid in procs and procs[pid].ppid not in seen:
+                pid = procs[pid].ppid
+                seen.add(pid)
+                d += 1
+            return d
+
+        members = sorted(procs, key=lambda pid: (depth(pid), pid))
+        unfrozen = [pid for pid in members if not self._is_frozen(pid, procs[pid])]
+        if not unfrozen:
+            return None
+        unfrozen = unfrozen[:MAX_FORK_BOMB_FREEZE]
+        top = members[0]
+        shells = tuple(pid for pid in self.checkParents(top, procs[top].ppid)[:-1] if pid not in procs)
+
+        logging.info(
+            "process group %d caused %d%% of %d major faults, freezing %d of its %d processes"
+            % (pgrp, 100 * group_faults[pgrp] / total, total, len(unfrozen), len(procs))
+        )
+        if diagnostic_log:
+            diagnostic_log(
+                f"ProcessGroupProcessSelector: pgrp={pgrp}, faults={group_faults[pgrp]}, "
+                f"weighted={passing[pgrp][1]}, rank={passing[pgrp][0]}, total={total}"
+            )
+        ret = ProcessGroupPids(shells + tuple(unfrozen))
+        ret.paced = len(shells)
+        ret.pgid = pgrp
+        return ret
+
+
 class GlobalProcessSelector(ProcessSelector):
     """
     This is a collection of the various process selectors.
@@ -2610,6 +2868,9 @@ class GlobalProcessSelector(ProcessSelector):
         ##   were previously identified by LastFrozenProcessSelector.
         ## * CgroupPressureProcessSelector is the best at targeting but
         ##   slightly more expensive
+        ## * ProcessGroupProcessSelector only fires when one process group
+        ##   causes most of the faults, such as a job respawning workers too
+        ##   fast for the per-pid selectors to catch
         ## * OOMScoreProcessSelector is cheaper than
         ##   PageFaultingProcessSelector()
         ## * PageFaultingProcessSelector() is expensive and gives many false
@@ -2629,6 +2890,7 @@ class GlobalProcessSelector(ProcessSelector):
         selectors.extend(
             [
                 CgroupPressureProcessSelector(),
+                ProcessGroupProcessSelector(),
                 OOMScoreProcessSelector(),
                 PageFaultingProcessSelector(),
             ]
@@ -2847,7 +3109,8 @@ class FreezeBlacklist:
         hold forever.  Escalation survives partial consumption of the current
         allowance; only expire() takes it away.
         """
-        pids = tuple(pids)
+        ## a ProcessGroupPids key keeps its pacing for BlacklistProcessSelector
+        pids = pids if isinstance(pids, tuple) else tuple(pids)
         now = time.time()
         entry = self.entries.get(pids)
         if entry is None:
@@ -3065,12 +3328,17 @@ class ThrashProtectState:
             logging.error("Oups.  Own pid is next on the list of processes to freeze.  This is very bad.  Skipping.")
             return ()
 
+        targets = signal_targets(pids_to_freeze)
+        if not targets:
+            logging.debug("no member of process group %s is left to freeze" % (pids_to_freeze,))
+            return ()
+
         # Check if any process in the chain should use cgroup freezing
         # (for tmux/screen sessions where SIGSTOP doesn't work properly)
         cgroup_path = None
         ## A fork bomb is stopped by SIGSTOP and stop_descendants(): a tmux
         ## scope also holds the panes the operator would deal with it from.
-        for pid in () if isinstance(selected, ForkBombPids) else pids_to_freeze:
+        for pid in () if isinstance(selected, ForkBombPids) else targets:
             cgroup_path = should_use_cgroup_freeze(pid)
             if cgroup_path:
                 break
@@ -3095,11 +3363,12 @@ class ThrashProtectState:
             return pids_to_freeze
 
         # Use SIGSTOP (original behavior)
-        for pid_to_freeze in pids_to_freeze:
+        paced = _paced_count(targets)
+        for i, pid_to_freeze in enumerate(targets):
             try:
                 debug_check_state(pid_to_freeze, 0)
                 kill(pid_to_freeze, signal.SIGSTOP)
-                if _is_jobctrl_chain(pids_to_freeze):
+                if i < paced:
                     time.sleep(config.max_acceptable_time_delta / 3)
             except ProcessLookupError:
                 continue
@@ -3111,7 +3380,7 @@ class ThrashProtectState:
         if isinstance(selected, ForkBombPids):
             self._hold(("sigstop", pids_to_freeze))
 
-        for pid_to_freeze in pids_to_freeze:
+        for pid_to_freeze in targets if isinstance(pids_to_freeze, ProcessGroupPids) else pids_to_freeze:
             ## Logging after freezing - as logging itself may be resource- and timeconsuming.
             ## Perhaps we should even fork it out.
             logging.info("froze pid %s" % str(pid_to_freeze))
@@ -3178,18 +3447,18 @@ class ThrashProtectState:
 
         return None
 
-    def unfreeze_something(self) -> list[int] | None:
+    def unfreeze_something(self) -> list[int] | ProcessGroupPids | None:
         pick = self._pick_unfreeze_item()
         if pick is None:
             return None
 
         item, pop_index = pick
-        item_type, cgroup_path, pids_to_unfreeze = unpack_frozen_item(item)
-        pids_to_unfreeze = list(normalize_pids(pids_to_unfreeze))
+        item_type, cgroup_path, stored_pids = unpack_frozen_item(item)
+        pids_to_unfreeze = list(normalize_pids(stored_pids))
 
         if cgroup_path:
             # Unfreeze via cgroup
-            logging.info("unfreezing pids %s (via cgroup)" % pids_to_unfreeze)
+            logging.info("unfreezing pids %s (via cgroup)", pids_to_unfreeze)
             # A cgroup that has vanished has no processes left to resume
             if not unfreeze_cgroup(cgroup_path) and os.path.isdir(cgroup_path):
                 logging.warning("failed to unfreeze cgroup %s, re-inserting" % cgroup_path)
@@ -3198,13 +3467,18 @@ class ThrashProtectState:
             self.frozen_cgroup_paths.discard(cgroup_path)
         else:
             # Unfreeze via SIGCONT
-            logging.info("unfreezing pids %s" % pids_to_unfreeze)
-            for pid_to_unfreeze in reversed(pids_to_unfreeze):
+            logging.info("unfreezing pids %s", pids_to_unfreeze)
+            ## Resumed in reverse: a pause after the topmost member of a
+            ## process group, and after each shell above it.
+            targets = signal_targets(stored_pids)
+            paced = _paced_count(targets)
+            for i in reversed(range(len(targets))):
+                pid_to_unfreeze = targets[i]
                 try:
                     logging.debug("going to unfreeze %s" % str(pid_to_unfreeze))
                     debug_check_state(pid_to_unfreeze, 1)
                     kill(pid_to_unfreeze, signal.SIGCONT)
-                    if _is_jobctrl_chain(pids_to_unfreeze):
+                    if paced and i <= paced:
                         time.sleep(config.max_acceptable_time_delta)
                 except ProcessLookupError:
                     ## ignore failure
@@ -3214,6 +3488,9 @@ class ThrashProtectState:
             log_unfrozen(pid_to_unfreeze)
 
         self.num_unfreezes += 1
+        if isinstance(stored_pids, ProcessGroupPids):
+            ## LastFrozenProcessSelector refreezes it, paced the same way
+            return stored_pids
         return pids_to_unfreeze
 
     def cleanup(self) -> None:
@@ -3227,7 +3504,7 @@ class ThrashProtectState:
             if item_type == "cgroup":
                 unfreeze_cgroup(cgroup_path)
             else:  # sigstop
-                for pid_to_unfreeze in reversed(normalize_pids(pids)):
+                for pid_to_unfreeze in reversed(signal_targets(normalize_pids(pids))):
                     try:
                         kill(pid_to_unfreeze, signal.SIGCONT)
                     except ProcessLookupError:

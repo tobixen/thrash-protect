@@ -36,6 +36,18 @@ should not:
   kernel OOM killer's first choice (`oom_score_adj` 1000, which stays after
   the processes are resumed), so it kills the fork bomb rather than everything
   else on the box.  `--fork-bomb-threshold` sets the size, and 0 turns it off.
+* Whole process groups as victims (`--pgroup-share`, default 50; 0 turns it
+  off).  A batch job that keeps starting new short-lived workers, such as
+  `find / | xargs grep`, could not be suspended: the worker causing the
+  trouble had exited before it could be stopped, and an innocent long-lived
+  process was suspended instead.  Page faults are now also added up per
+  process group, those of workers that have already exited included, and
+  when one group caused more than half of them, the whole group is
+  suspended, parent first.  The blacklist does not count towards that half,
+  it only decides between groups above it.  A group holding a whitelisted
+  process other than a shell, such as the window manager, is suspended only
+  when it caused 64 times (`--whitelist-score-divider`) as many faults as
+  everything else.
 * `--blacklist-escalation-cap`, bounding the growing hold on repeat offenders.
 * `--storage-type zram`, auto-detected.
 * `--oom-floor-pct` (default 5) and `--oom-floor-mem-pct` (default off), an
