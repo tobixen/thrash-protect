@@ -3017,6 +3017,65 @@ class TestLastFrozenPreferenceDecays:
         self._resumed_at(selector, 1100.0)
         assert self._scan_at(selector, 1150.0) == self.pids
 
+    def test_resumed_group_is_reselected_without_crashing(self):
+        """unfreeze_something() hands a resumed group back as a
+        ProcessGroupPids, a tuple: the selector must not format it with `%`,
+        which would take the tuple as its argument list."""
+        group = thrash_protect.ProcessGroupPids((42, 43))
+        selector = thrash_protect.LastFrozenProcessSelector(calm_period=60.0)
+        with patch("thrash_protect.time.time", return_value=1000.0):
+            selector.update(MagicMock(), MagicMock(unfrozen_pid=group))
+        with patch("thrash_protect.time.time", return_value=1010.0):
+            with patch("thrash_protect.get_all_frozen_pids", return_value=[]):
+                with patch.object(thrash_protect.ProcessSelector, "readStat", return_value=self.stat):
+                    assert selector.scan() == group
+
+    def test_skipped_when_already_frozen_again(self):
+        """unfreeze_something() returns a list, the frozen items hold tuples.
+
+        The "already frozen" check compared the two directly, so it never
+        matched an ordinary entry and the selector offered a frozen process.
+        """
+        selector = thrash_protect.LastFrozenProcessSelector(calm_period=60.0)
+        cur = MagicMock(unfrozen_pid=[42])
+        with patch("thrash_protect.time.time", return_value=1000.0):
+            selector.update(MagicMock(), cur)
+        with patch("thrash_protect.time.time", return_value=1010.0):
+            with patch("thrash_protect.get_all_frozen_pids", return_value=[(42,)]):
+                with patch.object(thrash_protect.ProcessSelector, "readStat", return_value=self.stat):
+                    assert selector.scan() is None
+
+    @staticmethod
+    def _ended_group():
+        """A group whose members have all exited; only the interactive
+        shell above it (pid 100) is still alive."""
+        group = thrash_protect.ProcessGroupPids((100, 400, 401))
+        group.paced = 1
+        group.pgid = 400
+        return group
+
+    def _only_the_shell_lives(self, pid):
+        return self.stat if pid == 100 else None
+
+    def test_ended_group_is_not_reselected_through_its_shell(self):
+        group = self._ended_group()
+        selector = thrash_protect.LastFrozenProcessSelector(calm_period=60.0)
+        with patch("thrash_protect.time.time", return_value=1000.0):
+            selector.update(MagicMock(), MagicMock(unfrozen_pid=group))
+        with patch("thrash_protect.time.time", return_value=1010.0):
+            with patch("thrash_protect.get_all_frozen_pids", return_value=[]):
+                with patch.object(thrash_protect.ProcessSelector, "readStat", side_effect=self._only_the_shell_lives):
+                    assert selector.scan() is None
+        assert selector.last_unfrozen_pid is None
+
+    def test_blacklist_skips_an_ended_group(self):
+        bl = thrash_protect.FreezeBlacklist(expiry_time=60.0)
+        bl.add(self._ended_group())
+        selector = thrash_protect.BlacklistProcessSelector(bl)
+        with patch.object(thrash_protect.ProcessSelector, "readStat", side_effect=self._only_the_shell_lives):
+            with patch.object(thrash_protect.ProcessSelector, "_is_frozen", return_value=False):
+                assert selector.scan() is None
+
     def test_global_selector_uses_blacklist_expiry(self):
         bl = thrash_protect.FreezeBlacklist(expiry_time=17.0)
         gps = thrash_protect.GlobalProcessSelector(blacklist=bl)
@@ -4270,3 +4329,363 @@ class TestForkBombSelector:
         self._freeze_two()
         thrash_protect._tp.reset()
         assert thrash_protect._tp.held_until == {}
+
+
+class TestProcessGroupSelector:
+    """On 2026-08-09 a `find | xargs -n100 grep` scan respawned its grep
+    every 100 files.  The top faulting pid was a moving target that exited
+    before it could be signalled, so the per-pid selectors fell through to
+    long-lived services.  Rolling the fault counts up to the process group,
+    reaped children included, finds the job.  See
+    docs/incident-2026-08-09-io-starvation.md, fix 4."""
+
+    @staticmethod
+    def _init(**kwargs):
+        ## the default job-control list comes from the host's /etc/shells
+        kwargs.setdefault("cmd_jobctrllist", ["bash", "sudo"])
+        thrash_protect.init_config(argparse.Namespace(config=None, **kwargs))
+
+    @pytest.fixture(autouse=True)
+    def _default_config(self):
+        ## config is module state; another test may have left pgroup_share at 0
+        self._init()
+
+    @staticmethod
+    def _stat(pid, cmd, ppid, pgrp, majflt=0, cmajflt=0, state="S"):
+        return b"%d (%s) %s %d %d %d 0 -1 0 0 0 %d %d 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" % (
+            pid,
+            cmd.encode(),
+            state.encode(),
+            ppid,
+            pgrp,
+            pgrp,
+            majflt,
+            cmajflt,
+        )
+
+    def _files(self, procs):
+        """procs: {pid: (cmd, ppid, pgrp, majflt[, cmajflt[, state]])}"""
+        return {"/proc/%d/stat" % pid: self._stat(pid, *p) for pid, p in procs.items()}
+
+    def _scan(self, selector, procs, scan=None):
+        files = self._files(procs)
+        with patch("thrash_protect.open", new=FileMockup(files).open):
+            with patch("thrash_protect.glob.glob", return_value=list(files)):
+                return (scan or selector.scan)()
+
+    @staticmethod
+    def _before():
+        """A batch job in group 400 next to postgres and an idle desktop
+        shell.  The job's pipeline is find | xargs grep, run by a script."""
+        return {
+            100: ("bash", 1, 100, 10),
+            300: ("postgres", 1, 300, 1000),
+            301: ("postgres", 300, 300, 1000),
+            400: ("scan.sh", 100, 400, 5),
+            401: ("find", 400, 400, 50),
+            402: ("xargs", 400, 400, 0, 0),
+            410: ("grep", 402, 400, 80),
+        }
+
+    @classmethod
+    def _after(cls):
+        """One scan later: grep 410 has been reaped by xargs (its faults now
+        count in xargs' cmajflt) and replaced by grep 420.  postgres 301 is
+        the single biggest faulter among the processes that are alive."""
+        procs = cls._before()
+        del procs[410]
+        procs[301] = ("postgres", 300, 300, 1300)
+        procs[401] = ("find", 400, 400, 90)
+        procs[402] = ("xargs", 400, 400, 0, 5000)
+        procs[420] = ("grep", 402, 400, 200)
+        return procs
+
+    def _run(self, before=None, after=None):
+        selector = thrash_protect.ProcessGroupProcessSelector()
+        assert self._scan(selector, before or self._before()) is None
+        return self._scan(selector, after or self._after())
+
+    def test_per_pid_selector_falls_through_to_postgres(self):
+        """Control: the existing per-pid view picks the innocent bystander."""
+        selector = thrash_protect.PageFaultingProcessSelector()
+        self._scan(selector, self._before())
+        assert self._scan(selector, self._after()) == (301,)
+
+    def test_respawning_job_group_is_selected(self):
+        """The parent group is selected, parents first, not a transient child."""
+        result = self._run()
+        assert tuple(result) == (100, 400, 401, 402, 420)
+
+    def test_jobctrl_shell_is_paced_group_is_not(self):
+        result = self._run()
+        assert isinstance(result, thrash_protect.ProcessGroupPids)
+        assert result.paced == 1
+
+    def test_first_scan_only_primes(self):
+        selector = thrash_protect.ProcessGroupProcessSelector()
+        assert self._scan(selector, self._after()) is None
+
+    def test_stale_sample_only_primes(self):
+        selector = thrash_protect.ProcessGroupProcessSelector()
+        self._scan(selector, self._before())
+        selector.sampled_at -= thrash_protect.PGROUP_SAMPLE_MAX_AGE + 1
+        assert self._scan(selector, self._after()) is None
+
+    def test_distributed_demand_is_left_to_other_selectors(self):
+        """No group above the share: demand is spread, nobody is a culprit."""
+        before = self._before()
+        after = self._after()
+        after[301] = ("postgres", 300, 300, 1000 + 3000)
+        before[500] = ("java", 1, 500, 0)
+        after[500] = ("java", 1, 500, 3000)
+        assert self._run(before, after) is None
+
+    def test_share_zero_disables(self):
+        self._init(pgroup_share=0)
+        assert self._run() is None
+
+    def test_config_default(self):
+        thrash_protect.init_config(argparse.Namespace(config=None))
+        assert thrash_protect.config.pgroup_share == 50.0
+
+    def test_group_with_never_freeze_member_is_skipped(self):
+        before = self._before()
+        after = self._after()
+        before[403] = after[403] = ("systemd", 400, 400, 0)
+        assert self._run(before, after) is None
+
+    def test_own_group_is_skipped(self):
+        own = thrash_protect.getpid()
+        before = self._before()
+        after = self._after()
+        before[own] = after[own] = ("thrash-protect", 400, 400, 0)
+        assert self._run(before, after) is None
+
+    def test_frozen_members_are_left_out(self):
+        after = self._after()
+        after[401] = ("find", 400, 400, 90, 0, "T")
+        assert tuple(self._run(after=after)) == (100, 400, 402, 420)
+
+    def test_fully_frozen_group_is_skipped(self):
+        after = {
+            pid: (*p[:3], p[3], p[4] if len(p) > 4 else 0, "T") if p[2] == 400 else p
+            for pid, p in self._after().items()
+        }
+        assert self._run(after=after) is None
+
+    def test_member_count_is_capped(self):
+        before = self._before()
+        after = self._after()
+        for pid in range(1000, 1200):
+            before[pid] = ("grep", 402, 400, 0)
+            after[pid] = ("grep", 402, 400, 10)
+        result = self._run(before, after)
+        assert len(result) == thrash_protect.MAX_FORK_BOMB_FREEZE + result.paced
+        assert tuple(result[:4]) == (100, 400, 401, 402)
+
+    def test_whitelisted_member_weights_the_whole_group(self):
+        """A job holding the window manager is not frozen for causing most
+        of the faults: the whole group's score is divided by
+        whitelist_score_divider."""
+        before = self._before()
+        after = self._after()
+        before[403] = after[403] = ("openbox", 400, 400, 0)
+        assert self._run(before, after) is None
+
+    def test_whitelisted_group_is_frozen_when_overwhelming(self):
+        """Whitelisting does not make a group ineligible: one causing more
+        than whitelist_score_divider times all the other faults is frozen,
+        the whitelisted member included."""
+        before = self._before()
+        after = self._after()
+        before[403] = after[403] = ("openbox", 400, 400, 0)
+        ## 5240 faults in the job against 50 for postgres
+        after[301] = ("postgres", 300, 300, 1050)
+        result = self._run(before, after)
+        assert result is not None and 403 in result
+
+    def test_job_control_shell_does_not_weight_the_group_down(self):
+        """A job run as `bash scan.sh` holds a shell in its group.  Shells are
+        whitelisted, but a shell in the group says nothing about the group
+        being the desktop: it is still frozen like any other job."""
+        self._init(cmd_whitelist=["bash", "openbox"])
+        before = self._before()
+        after = self._after()
+        before[400] = after[400] = ("bash", 100, 400, 5)
+        result = self._run(before, after)
+        assert result is not None and 400 in result
+
+    def test_login_shell_in_the_group_does_not_weight_it_down_either(self):
+        self._init(cmd_whitelist=["bash", "openbox"])
+        before = self._before()
+        after = self._after()
+        before[400] = after[400] = ("-bash", 100, 400, 5)
+        result = self._run(before, after)
+        assert result is not None and 400 in result
+
+    def test_whitelisted_member_is_not_divided_twice(self):
+        before = self._before()
+        after = self._after()
+        before[403] = ("openbox", 400, 400, 0)
+        after[403] = ("openbox", 400, 400, 6000)
+        after[402] = ("xargs", 400, 400, 0, 0)
+        after[301] = ("postgres", 300, 300, 1050)
+        result = self._run(before, after)
+        assert result is not None and 403 in result
+
+    @staticmethod
+    def _spread():
+        """Demand spread over three groups: postgres and make with 4000
+        faults each, java with 300 (3.6 %)."""
+        before = {
+            300: ("postgres", 1, 300, 0),
+            500: ("java", 1, 500, 0),
+            600: ("make", 1, 600, 0),
+        }
+        after = {
+            300: ("postgres", 1, 300, 4000),
+            500: ("java", 1, 500, 300),
+            600: ("make", 1, 600, 4000),
+        }
+        return before, after
+
+    def test_blacklist_does_not_pass_the_gate(self):
+        """The share is of raw faults; the blacklist multiplier would let a
+        group with 3.6 % of them pass 50 %."""
+        self._init(cmd_blacklist=["java"])
+        assert self._run(*self._spread()) is None
+
+    def test_blacklist_ranks_groups_above_the_share(self):
+        """Among groups above the share, the blacklisted one is chosen."""
+        self._init(cmd_blacklist=["java"], pgroup_share=30)
+        before, after = self._spread()
+        after[500] = ("java", 1, 500, 3000)
+        after[600] = ("make", 1, 600, 1000)
+        assert tuple(self._run(before, after)) == (500,)
+
+    def test_reaped_child_is_not_counted_twice(self):
+        """A long-lived child reaped by its parent shows up in the parent's
+        cmajflt with all the faults of its life, which earlier scans have
+        already counted for the child's own group."""
+        before = {
+            300: ("postgres", 1, 300, 0),
+            500: ("code", 1, 500, 100),
+            600: ("rg", 500, 600, 50000),
+            700: ("java", 1, 700, 0),
+        }
+        after = {
+            300: ("postgres", 1, 300, 300),
+            500: ("code", 1, 500, 100, 50010),
+            700: ("java", 1, 700, 300),
+        }
+        assert self._run(before, after) is None
+
+    def test_update_samples_during_cooldown(self):
+        """The round-robin seldom reaches the selector twice within
+        PGROUP_SAMPLE_MAX_AGE, so update() samples while the box is
+        cooling down, and the scan after a re-clog has a delta to act on."""
+        gps = thrash_protect.GlobalProcessSelector()
+        prev = MagicMock(pagefaults=0, cooldown_counter=3)
+        cur = MagicMock(pagefaults=0, cooldown_counter=3, unfrozen_pid=[999])
+        with (
+            patch.object(gps.fork_bomb_selector, "scan", return_value=None),
+            patch.object(thrash_protect.CgroupPressureProcessSelector, "scan", return_value=None),
+            patch.object(thrash_protect.OOMScoreProcessSelector, "scan", return_value=(301,)),
+            patch("thrash_protect.get_all_frozen_pids", return_value=[]),
+        ):
+            self._scan(None, self._before(), scan=lambda: gps.update(prev, cur))
+            result = self._scan(None, self._after(), scan=gps.scan)
+        assert tuple(result) == (100, 400, 401, 402, 420)
+
+    def test_update_does_not_sample_twice_in_a_tick(self):
+        selector = thrash_protect.ProcessGroupProcessSelector()
+        self._scan(selector, self._before())
+        cur = MagicMock(pagefaults=0, cooldown_counter=3)
+        with patch("thrash_protect.glob.glob") as glob:
+            selector.update(MagicMock(pagefaults=0), cur)
+        glob.assert_not_called()
+
+    def test_selector_in_global_collection(self):
+        selector_types = [type(s).__name__ for s in thrash_protect.GlobalProcessSelector().collection]
+        assert (
+            selector_types.index("ProcessGroupProcessSelector")
+            == selector_types.index("CgroupPressureProcessSelector") + 1
+        )
+
+    @patch("thrash_protect.log_frozen")
+    @patch("thrash_protect.log_unfrozen")
+    @patch("thrash_protect.time.sleep")
+    @patch("thrash_protect.kill")
+    def test_only_the_shell_chain_is_paced(self, kill, sleep, _unfrozen, _frozen):
+        """Pacing every member would stall the loop for a tick per member,
+        which check_delay() reads as thrashing."""
+        pids = thrash_protect.ProcessGroupPids((100, 400, 401, 402, 420))
+        pids.paced = 1
+        tp = thrash_protect._tp
+        with patch("thrash_protect.should_use_cgroup_freeze", return_value=None):
+            assert tp.freeze_something(pids) == pids
+        assert [c.args for c in kill.call_args_list] == [(pid, signal.SIGSTOP) for pid in pids]
+        assert sleep.call_count == 1
+        kill.reset_mock()
+        sleep.reset_mock()
+        resumed = tp.unfreeze_something()
+        assert [c.args for c in kill.call_args_list] == [(pid, signal.SIGCONT) for pid in reversed(pids)]
+        ## after the group, before the shell
+        assert sleep.call_count == 2
+        ## kept for LastFrozenProcessSelector, which refreezes it as such
+        assert isinstance(resumed, thrash_protect.ProcessGroupPids) and resumed.paced == 1
+
+    @staticmethod
+    def _members(stats):
+        procstat = thrash_protect.ProcessSelector.procstat
+        table = {pid: procstat("x", "S", 0, 1, pgrp) for pid, pgrp in stats.items()}
+        return patch.object(thrash_protect.ProcessSelector, "readStat", side_effect=lambda pid: table.get(pid))
+
+    @patch("thrash_protect.log_frozen")
+    @patch("thrash_protect.log_unfrozen")
+    @patch("thrash_protect.time.sleep")
+    @patch("thrash_protect.kill")
+    def test_refreeze_skips_reused_pids(self, kill, _sleep, _unfrozen, _frozen):
+        """A stored group is refrozen later: a member that has exited may by
+        then be an unrelated process with the same pid."""
+        pids = thrash_protect.ProcessGroupPids((100, 400, 401, 402, 420))
+        pids.paced = 1
+        pids.pgid = 400
+        tp = thrash_protect._tp
+        ## 401 is an unrelated process now, 420 is gone
+        with self._members({100: 100, 400: 400, 401: 777, 402: 400}):
+            with patch("thrash_protect.should_use_cgroup_freeze", return_value=None):
+                tp.freeze_something(pids)
+            assert [c.args for c in kill.call_args_list] == [(pid, signal.SIGSTOP) for pid in (100, 400, 402)]
+            kill.reset_mock()
+            tp.unfreeze_something()
+            assert [c.args for c in kill.call_args_list] == [(pid, signal.SIGCONT) for pid in (402, 400, 100)]
+
+    @patch("thrash_protect.log_frozen")
+    @patch("thrash_protect.time.sleep")
+    @patch("thrash_protect.kill")
+    def test_refreeze_of_a_vanished_group_stops_nothing(self, kill, _sleep, _frozen):
+        """Without members left, the job-control shell is not stopped alone."""
+        pids = thrash_protect.ProcessGroupPids((100, 400, 401))
+        pids.paced = 1
+        pids.pgid = 400
+        tp = thrash_protect._tp
+        with self._members({100: 100, 401: 777}):
+            with patch("thrash_protect.should_use_cgroup_freeze", return_value=None):
+                assert tp.freeze_something(pids) == ()
+        kill.assert_not_called()
+        assert tp.frozen_items == []
+
+    def test_blacklist_keeps_the_pacing(self):
+        """BlacklistProcessSelector hands back the key it was given."""
+        pids = thrash_protect.ProcessGroupPids((100, 400, 401))
+        pids.paced = 1
+        blacklist = thrash_protect.FreezeBlacklist()
+        blacklist.add(pids)
+        with patch.object(
+            thrash_protect.ProcessSelector,
+            "readStat",
+            return_value=thrash_protect.ProcessSelector.procstat("x", "S", 0, 1),
+        ):
+            selected = thrash_protect.BlacklistProcessSelector(blacklist).scan()
+        assert isinstance(selected, thrash_protect.ProcessGroupPids) and selected.paced == 1

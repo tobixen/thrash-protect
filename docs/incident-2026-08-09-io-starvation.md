@@ -4,7 +4,7 @@ A whole-disk `grep` on a small VM caused thrash-protect to suspend 6–11 innoce
 processes continuously for over two hours, while never catching the process
 responsible.  There was no thrashing: swap-in was **zero** and the major fault
 rate was ~1.4/s.  This document records the measurements, the trigger analysis,
-and the fixes.  Fixes 1–3 are implemented; 4–7 are still proposals.
+and the fixes.  Fixes 1–3 are implemented, 4 in part; 5–7 are still proposals.
 
 Host: broxbox05, Ubuntu jammy, kernel 5.15.0-76-generic, 1 vCPU, 1963 MB RAM,
 3906 MB swap (1297 MB in use), 80 GB `QEMU HARDDISK` on `mq-deadline`.
@@ -233,8 +233,8 @@ latency-sensitive services *to* the batch job.
 
 ## Fixes
 
-Items 1–3 are **implemented**; see the `[Unreleased]` CHANGELOG section.
-Items 4–7 remain proposals.  Items 4 and 5 overlap with existing TODO entries;
+Items 1–3 are **implemented**, and 4 in part; see the `[Unreleased]` CHANGELOG
+section.  Items 5–7 remain proposals.  Items 4 and 5 overlap with existing TODO entries;
 see cross-references.
 
 **1. Trust memory PSI only insofar as it is anon-driven.** ✅ *implemented*
@@ -288,13 +288,31 @@ the tool exists for.  Gating on "the raw swap signal would not have triggered
 anyway" is strictly safer: it cannot suppress real thrashing at any disk
 utilisation.*
 
-**4. Roll victim accounting up to the process group.**
+**4. Roll victim accounting up to the process group.** ✅ *implemented in part*
 Aggregate `/proc/<pid>/io:read_bytes` and fault counters by pgid/session/cgroup
 rather than pid, and signal with `kill(-pgid, SIGSTOP)` or the cgroup freezer.
 This is what would have actually caught `scan2022.sh`, and it removes the
 "process is probably gone" log spam as a side effect.
 *Closely related to TODO "Fork Bomb Protection" (GitHub #39) and "Parent Process
 Freezing / Job Control" (GitHub #12) — the same rollup serves all three.*
+
+*What was built: `ProcessGroupProcessSelector`, one more selector in the
+round-robin.  It adds up, per pgid, the major faults since its previous sample
+of every member plus those of the children they have reaped (`cmajflt`), so a
+grep that has already exited still counts for its job.  It samples on every
+tick of a cooldown, so the scan after a re-clog has a recent delta.  It acts
+only on the concentration test below: when one group caused more than
+`--pgroup-share` (default 50) percent of all major faults; otherwise it leaves
+the choice to the per-pid selectors.  The share is of raw fault counts; the
+blacklist only ranks groups above it, and a group with a whitelisted member has
+its faults divided by `--whitelist-score-divider` first.  Deviations from the
+proposal: it rolls up by pgid only, not session or cgroup; it counts faults,
+not `read_bytes`, so a streaming reader whose IO is all `read()` and no faults
+is still invisible to it (that case is now kept from triggering at all by fix
+3); and it signals the members one by one, parents first and with the
+job-control shells above the group, rather than `kill(-pgid)`, so the frozen
+item stays a list of pids like every other and the blacklist, the frozen-pid
+file and the crash recovery need no change.*
 
 **5. Floor the poll interval; give freezes a minimum quantum.**
 Put a floor under `get_sleep_interval()` so `cooldown_counter` cannot drive the
@@ -348,10 +366,11 @@ suite fails if a fix degenerates into simply switching the amplifier off:
 | `test_without_io_pressure_the_same_sample_still_triggers` | control: the veto is what changed the outcome |
 | `test_io_pressure_does_not_veto_real_thrashing` | heavy swap on a saturated disk still triggers |
 
-Still to write, for the proposals not yet implemented:
-
-- pgid rollup: a parent respawning short-lived high-IO children → the *parent
-  group* must be selected, not a transient child.
+`TestProcessGroupSelector` covers fix 4:
+`test_respawning_job_group_is_selected` has a parent respawning short-lived
+high-fault children and asserts the *parent group* is selected, not a
+transient child; `test_per_pid_selector_falls_through_to_postgres` is its
+control, the per-pid selector picking a bystander on the same data.
 
 ## Note for operators
 
