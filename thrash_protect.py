@@ -2686,10 +2686,13 @@ class ProcessGroupProcessSelector(ProcessSelector):
     its own group already, so those are taken off its parent's again.
 
     It only acts when demand is concentrated: one group must account for
-    more than `pgroup_share` percent of all the faults on the box.  If no
-    group does, demand is spread out, and the other selectors pick one
-    process at a time as before.  The group's members are then frozen
-    parents first, so the respawning parent cannot start a new worker
+    more than `pgroup_share` percent of all the faults on the box, and
+    fault at the rate that counts as thrashing, more than
+    swap_page_threshold major faults per `interval` since the previous
+    sample.  With the real culprit frozen, an idle group faulting a
+    handful of times holds most of what is left.  If no group passes,
+    demand is spread out, and the other selectors pick one process at a
+    time as before.  The group's members are then frozen parents first, so the respawning parent cannot start a new worker
     behind the freeze, and with the job-control shells above the group, as
     checkParents() does for a single process.
 
@@ -2716,10 +2719,8 @@ class ProcessGroupProcessSelector(ProcessSelector):
         ## whether scan() has sampled since the last update(), in which case
         ## update() leaves it for this tick
         self.scanned: bool = False
-        self.cooldown_counter: int = 0
 
     def update(self, prev: SystemState, cur: SystemState) -> None:
-        self.cooldown_counter = cur.cooldown_counter
         scanned, self.scanned = self.scanned, False
         if scanned or config.pgroup_share <= 0:
             return
@@ -2731,16 +2732,19 @@ class ProcessGroupProcessSelector(ProcessSelector):
         if cur.cooldown_counter > 0 or surge:
             self._sample()
 
-    def _sample(self) -> tuple[dict[int, list[tuple[int, ProcessSelector.procstat]]], dict[int, int], int, bool]:
+    def _sample(
+        self,
+    ) -> tuple[dict[int, list[tuple[int, ProcessSelector.procstat]]], dict[int, int], int, bool, float]:
         """Read every process and compare with the previous sample.
 
         Returns the members per group, the new faults per group, the total
-        of new faults, and whether the previous sample was fresh enough to
-        compare with.
+        of new faults, whether the previous sample was fresh enough to
+        compare with, and its age in seconds.
         """
         now = time.monotonic()
         previous = self.faults_by_pid
-        fresh = self.sampled_at is not None and 0 <= now - self.sampled_at <= PGROUP_SAMPLE_MAX_AGE
+        age = now - self.sampled_at if self.sampled_at is not None else 0.0
+        fresh = self.sampled_at is not None and 0 <= age <= PGROUP_SAMPLE_MAX_AGE
 
         faults: dict[int, tuple[int, int]] = {}
         delta: dict[int, int] = {}
@@ -2773,13 +2777,13 @@ class ProcessGroupProcessSelector(ProcessSelector):
             total += d
             groups.setdefault(stats.pgrp, []).append((pid, stats))
             group_faults[stats.pgrp] = group_faults.get(stats.pgrp, 0) + d
-        return groups, group_faults, total, fresh
+        return groups, group_faults, total, fresh, age
 
     def scan(self) -> ProcessGroupPids | None:
         share = config.pgroup_share
         if share <= 0:
             return None
-        groups, group_faults, total, fresh = self._sample()
+        groups, group_faults, total, fresh, age = self._sample()
         self.scanned = True
         if not fresh:
             logging.debug("process group scan: sample taken, nothing selected")
@@ -2788,11 +2792,16 @@ class ProcessGroupProcessSelector(ProcessSelector):
             return None
 
         own = (getpid(), getppid())
+        ## A share of a handful of faults is noise: with the real culprit
+        ## frozen, any group that faults at all holds most of what is left.
+        ## A group must fault at the thrashing rate, per interval of the
+        ## sample's age; a cooldown tick is shorter, and counts as one.
+        floor = config.swap_page_threshold * max(1.0, age / config.interval)
         ## (rank, weighted faults) of each group above the share
         passing: dict[int, tuple[float, float]] = {}
         for pgrp, members in groups.items():
             raw = group_faults[pgrp]
-            if pgrp <= 0 or not raw:
+            if pgrp <= 0 or raw <= floor:
                 continue
             if any(pid in own or self._never_freeze(pid, stats) for pid, stats in members):
                 continue
@@ -2807,9 +2816,6 @@ class ProcessGroupProcessSelector(ProcessSelector):
                 weighted /= config.whitelist_score_divider
             ## the rest of the box is not reweighted for this group's sake
             if weighted * 100 <= share * (weighted + total - raw):
-                continue
-            ## same floor as PageFaultingProcessSelector
-            if weighted <= 4.0 / (self.cooldown_counter + 1.0):
                 continue
             rank = weighted
             if any(stats.cmd in config.cmd_blacklist for _, stats in members):

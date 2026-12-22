@@ -42,9 +42,10 @@ should not:
   trouble had exited before it could be stopped, and an innocent long-lived
   process was suspended instead.  Page faults are now also added up per
   process group, those of workers that have already exited included, and
-  when one group caused more than half of them, the whole group is
-  suspended, parent first.  The blacklist does not count towards that half,
-  it only decides between groups above it.  A group holding a whitelisted
+  when one group caused more than half of them, at a rate that counts as
+  thrashing (`--swap-page-threshold` per `--interval`), the whole group is
+  suspended, parent first.  The blacklist does not count towards that
+  half, it only decides between groups above it.  A group holding a whitelisted
   process other than a shell, such as the window manager, is suspended only
   when it caused 64 times (`--whitelist-score-divider`) as many faults as
   everything else.

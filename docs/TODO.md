@@ -156,7 +156,12 @@ when it caused most of them.  Still open:
 * Only a process group as a whole is frozen; the long-quantum and
   round-robin parts of the incident document's concentration test are not
   built.
-* Not yet tried against a real respawning job.
+* Tried on a laptop (SSD swap) only with the job in a memory-capped scope
+  of its own: the group selector found the whole job, and froze no other
+  group.  The per-pid selectors still froze bystanders in the same runs,
+  and may freeze the job's scope before the group selector's turn.  A
+  respawning job that shares its cgroup with other processes is not yet
+  tried.
 
 ### Victim choice when the box re-clogs seconds after every resume
 

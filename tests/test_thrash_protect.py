@@ -4343,6 +4343,8 @@ class TestProcessGroupSelector:
     def _init(**kwargs):
         ## the default job-control list comes from the host's /etc/shells
         kwargs.setdefault("cmd_jobctrllist", ["bash", "sudo"])
+        ## the fault floor follows the swap type, so not the host's
+        kwargs.setdefault("storage_type", "hdd")
         thrash_protect.init_config(argparse.Namespace(config=None, **kwargs))
 
     @pytest.fixture(autouse=True)
@@ -4439,6 +4441,44 @@ class TestProcessGroupSelector:
         before[500] = ("java", 1, 500, 0)
         after[500] = ("java", 1, 500, 3000)
         assert self._run(before, after) is None
+
+    @staticmethod
+    def _idle_session(faults):
+        """An idle session that faulted `faults` times while the real
+        culprit was frozen, the only group to fault at all."""
+        before = {100: ("bash", 1, 100, 10), 200: ("claude", 1, 200, 50)}
+        after = {100: ("bash", 1, 100, 10), 200: ("claude", 1, 200, 50 + faults)}
+        return before, after
+
+    def test_a_handful_of_faults_selects_nothing(self):
+        """Seen on a laptop with SSD swap: while the real culprit was frozen,
+        an idle session's group caused 100% of 6 major faults and was
+        frozen.  A group must fault at the rate that counts as thrashing."""
+        self._init(storage_type="ssd")
+        assert thrash_protect.config.swap_page_threshold == 64
+        assert self._run(*self._idle_session(6)) is None
+        assert tuple(self._run(*self._idle_session(65))) == (200,)
+
+    def test_the_floor_grows_with_the_sample_age(self):
+        """Outside a cooldown the sample can be up to a minute old.  An idle
+        session faulting once a second must not pass over 30 s."""
+        selector = thrash_protect.ProcessGroupProcessSelector()
+        before, after = self._idle_session(30)
+        self._scan(selector, before)
+        selector.sampled_at -= 30
+        assert self._scan(selector, after) is None
+        ## 30 s is 60 intervals of 0.5 s, at 4 pages each on HDD
+        selector = thrash_protect.ProcessGroupProcessSelector()
+        before, after = self._idle_session(250)
+        self._scan(selector, before)
+        selector.sampled_at -= 30
+        assert tuple(self._scan(selector, after)) == (200,)
+
+    def test_zram_floor_is_the_thrash_trigger(self):
+        """zram thrashes at 512 pages a tick: a group causing 1000 faults
+        in one is a culprit, not noise."""
+        self._init(storage_type="zram")
+        assert tuple(self._run(*self._idle_session(1000))) == (200,)
 
     def test_share_zero_disables(self):
         self._init(pgroup_share=0)
