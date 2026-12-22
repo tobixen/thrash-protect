@@ -3030,6 +3030,21 @@ class TestLastFrozenPreferenceDecays:
                 with patch.object(thrash_protect.ProcessSelector, "readStat", return_value=self.stat):
                     assert selector.scan() == group
 
+    def test_skipped_when_already_frozen_again(self):
+        """unfreeze_something() returns a list, the frozen items hold tuples.
+
+        The "already frozen" check compared the two directly, so it never
+        matched an ordinary entry and the selector offered a frozen process.
+        """
+        selector = thrash_protect.LastFrozenProcessSelector(calm_period=60.0)
+        cur = MagicMock(unfrozen_pid=[42])
+        with patch("thrash_protect.time.time", return_value=1000.0):
+            selector.update(MagicMock(), cur)
+        with patch("thrash_protect.time.time", return_value=1010.0):
+            with patch("thrash_protect.get_all_frozen_pids", return_value=[(42,)]):
+                with patch.object(thrash_protect.ProcessSelector, "readStat", return_value=self.stat):
+                    assert selector.scan() is None
+
     @staticmethod
     def _ended_group():
         """A group whose members have all exited; only the interactive

@@ -114,6 +114,10 @@ so a clog minutes later sent thrash-protect back to it instead of to the actual
 memory hog.  The preference now lapses `--blacklist-expiry-time` (default 60 s)
 after the resume.
 
+That preference also offered a process that had already been suspended again:
+the check for "already suspended" never matched an ordinary entry.  It now
+does, so the cycle goes on to pick another process.
+
 zram swap was detected as an SSD, and every page compressed into it was
 weighted eight times as heavily as the same page compressed into zswap.  On a
 zram-only laptop that froze processes on bursts of writes to zram with almost

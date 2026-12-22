@@ -2245,7 +2245,8 @@ class LastFrozenProcessSelector(ProcessSelector):
             logging.debug("last unfrozen_pid was resumed more than %ss ago - choosing afresh" % self.calm_period)
             self.last_unfrozen_pid = None
             return None
-        if self.last_unfrozen_pid in get_all_frozen_pids():
+        ## unfreeze_something() hands back a list, the frozen items hold tuples
+        if normalize_pids(self.last_unfrozen_pid) in [normalize_pids(p) for p in get_all_frozen_pids()]:
             logging.debug("last unfrozen_pid is already frozen")
             return None
         logging.debug("last unfrozen process return - selected pid: %s", self.last_unfrozen_pid)
