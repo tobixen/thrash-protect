@@ -65,6 +65,9 @@ should not:
   the floor clears.  Reaching the floor is logged once, as a level rather
   than a prediction.  On a box that runs with full swap on purpose, set
   `--oom-floor-pct 0` to disable it.
+* `--log-file` and `--state-file` (`THRASH_PROTECT_LOG_FILE`,
+  `THRASH_PROTECT_STATE_FILE`) move the log and the list of suspended
+  processes (https://github.com/tobixen/thrash-protect/issues/26).
 
 ### Fixed
 

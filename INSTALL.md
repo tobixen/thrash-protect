@@ -221,6 +221,22 @@ There are three useful ways to monitor:
 * Age of the /tmp/thrash-protect-frozen-pid-list file; if it exists
   and is old, most likely thrash-protect is not running anymore.
 
+The file can be moved with `--state-file` (`THRASH_PROTECT_STATE_FILE`), and
+the log with `--log-file` (`THRASH_PROTECT_LOG_FILE`).  The path must be
+absolute and the directory must exist, or thrash-protect refuses to start.
+Checks that name the old path, like those in the puppet templates here, have
+to be changed too: that file being absent then says nothing.
+
+Stopping thrash-protect does not resume what it has suspended; the next run
+does, from the state file it is told to use.  So when you change the path,
+stop thrash-protect first and resume what the old file lists, if it exists:
+
+    kill -CONT $(cat /tmp/thrash-protect-frozen-pid-list)
+
+With frozen cgroups there is a list of those as well,
+`/tmp/thrash-protect-frozen-cgroup-list` (or `STATE_FILE.cgroups` where the
+path was changed before); write `0` to `cgroup.freeze` in each.
+
 nrpe-scripts and icinga-configuration may be done available on request.
 
 Subdirectories

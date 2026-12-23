@@ -7,6 +7,8 @@ when thrash-protect is throttling processes.
 These scripts are **independent of thrash-protect itself** — they simply
 monitor the state file (`/tmp/thrash-protect-frozen-pid-list`) that
 thrash-protect already writes.  No changes to thrash-protect are required.
+If thrash-protect runs with another `--state-file`, set
+`THRASH_PROTECT_STATE_FILE` to the same path in their environment.
 
 Both scripts use only the Python standard library (no external dependencies).
 

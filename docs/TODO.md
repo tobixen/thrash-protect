@@ -239,6 +239,19 @@ Suspending a child process causes side-effects for the parent sometimes (notably
 
 **Possible approach**: Always freeze the parent process before suspending a child (possibly recursively, but never freezing PID 1).  Needs more research and testing.
 
+### Resume everything on SIGTERM
+
+There is no SIGTERM handler, so `systemctl stop thrash-protect` (or a plain
+`kill`) ends the daemon without the cleanup in `main()`, and leaves suspended
+processes and frozen cgroups as they are.  The next start resumes them from
+the state file, which hides it, but nothing does when the daemon stays
+stopped, is uninstalled, or comes back with another `--state-file`.
+
+A handler that raises `SystemExit` in the main loop is enough for `cleanup()`
+to run.  To check: a stop during a freeze resumes everything and removes both
+state files, and a stop in the middle of freezing a process group does not
+leave some of it out.  The workaround in INSTALL.md, "Monitoring", can go then.
+
 ## Medium Priority
 
 ### Swap product threshold refactoring
@@ -333,18 +346,6 @@ This would allow:
 - Better separation of concerns
 - Easier testing
 
-### Configurable Log Paths (GitHub #26)
-
-Currently hardcoded:
-- `/var/log/thrash-protect.log`
-- `/tmp/thrash-protect-frozen-pid-list`
-
-Add environment variables:
-- `THRASH_PROTECT_LOG_FILE`
-- `THRASH_PROTECT_STATE_FILE`
-
-Note: The original proposal to use `/dev/shm` instead of `/tmp` (#26) is largely moot since most modern distros mount `/tmp` as tmpfs.
-
 ### Review Process Whitelist
 
 The default `cmd_whitelist` may need updating for modern systems:
@@ -397,7 +398,7 @@ Consider adding:
 | Issue | Title | Status | TODO Section |
 |-------|-------|--------|-------------|
 | #12 | Parent process getting frozen | Open | High: Parent Process Freezing |
-| #26 | Store temp files on /dev/shm | **Closed** | Low: Configurable Log Paths |
+| #26 | Store temp files on /dev/shm | **Closed** | ✅ Done (`--state-file`) |
 | #27 | Configuration for ZRAM/SSD swap | Open | High: SSD/ZRAM Default Settings |
 | #28 | Detect thrashing using PSI | **Closed** | ✅ Done |
 | #29 | Audio stuttering | **Closed** | N/A |

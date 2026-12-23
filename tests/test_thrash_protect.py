@@ -1,6 +1,7 @@
 ## TODO: I had to add a symlink from thrash-protect to thrash_protect to get this to work ...
 
 import argparse
+import importlib.util
 import inspect
 import json
 import logging
@@ -9,6 +10,7 @@ import signal
 import tempfile
 import time
 from io import BytesIO, StringIO
+from pathlib import Path
 from subprocess import CalledProcessError
 from unittest.mock import MagicMock, patch
 
@@ -23,14 +25,17 @@ _real_fork_bomb_scan = thrash_protect.ForkBombProcessSelector.scan
 
 
 @pytest.fixture(autouse=True)
-def reset_global_state():
+def reset_global_state(monkeypatch):
     """Reset global state before each test.
 
     Mocks detect_swap_storage_type to return None so SSD auto-detection
     doesn't change swap_page_threshold during tests (tests are calibrated
-    for the default threshold=4).
+    for the default threshold=4).  The caller's own THRASH_PROTECT_*
+    settings, which extras/README.md tells desktop users to export, are left out.
     """
     thrash_protect._tp.reset()
+    for name in [n for n in os.environ if n.startswith("THRASH_PROTECT_")]:
+        monkeypatch.delenv(name)
     with patch("thrash_protect.detect_swap_storage_type", return_value=None):
         with patch("thrash_protect.read_zram_swap", return_value=None):
             # The fork bomb selector writes oom_score_adj; tests that mock
@@ -2761,6 +2766,167 @@ class TestCgroupFreezeBugFixes:
         # Should have opened both files for writing
         mock_open.assert_any_call(thrash_protect.FROZEN_PID_FILE, "w")
         mock_open.assert_any_call(thrash_protect.FROZEN_CGROUP_FILE, "w")
+
+
+class TestConfigurablePaths:
+    """The log and state files can be moved: https://github.com/tobixen/thrash-protect/issues/26"""
+
+    @pytest.fixture
+    def paths(self, tmp_path):
+        log, state = tmp_path / "tp.log", tmp_path / "frozen"
+        with (
+            patch.object(thrash_protect.config, "log_file", str(log)),
+            patch.object(thrash_protect.config, "state_file", str(state)),
+        ):
+            yield log, state, tmp_path / "frozen.cgroups"
+        thrash_protect._tp.frozen_cgroup_paths.clear()
+
+    def _load(self, argv=(), **env):
+        with patch.dict(os.environ, env), patch("thrash_protect.load_from_file", return_value={}):
+            args = thrash_protect.create_argument_parser().parse_args(list(argv))
+            return thrash_protect.load_config(args)[0]
+
+    def test_defaults(self):
+        cfg = self._load()
+        assert cfg["log_file"] == "/var/log/thrash-protect.log"
+        assert cfg["state_file"] == "/tmp/thrash-protect-frozen-pid-list"
+
+    def test_from_environment_and_options(self):
+        env = {"THRASH_PROTECT_LOG_FILE": "/x/log", "THRASH_PROTECT_STATE_FILE": "/x/state"}
+        cfg = self._load(**env)
+        assert (cfg["log_file"], cfg["state_file"]) == ("/x/log", "/x/state")
+        cfg = self._load(["--log-file", "/y/log", "--state-file", "/y/state"], **env)
+        assert (cfg["log_file"], cfg["state_file"]) == ("/y/log", "/y/state")
+
+    def test_from_config_file(self):
+        cfg = thrash_protect.normalize_file_config({"log-file": "/x/log", "state_file": "/x/state"})
+        assert cfg == {"log_file": "/x/log", "state_file": "/x/state"}
+
+    @pytest.mark.parametrize("value", ["", " ", "frozen", "./frozen"])
+    def test_an_empty_or_relative_path_is_ignored(self, value):
+        """An empty value in a service file must not leave the daemon without a state file."""
+        cfg = self._load(THRASH_PROTECT_LOG_FILE=value, THRASH_PROTECT_STATE_FILE=value)
+        assert cfg["log_file"] == "/var/log/thrash-protect.log"
+        assert cfg["state_file"] == "/tmp/thrash-protect-frozen-pid-list"
+
+    @pytest.mark.parametrize("value", [None, "", "frozen"])
+    def test_no_usable_path_in_the_config_file(self, value):
+        """`state_file:` without a value is None in YAML."""
+        assert thrash_protect.normalize_file_config({"state_file": value}) == {}
+
+    @pytest.mark.parametrize("option", ["--log-file", "--state-file"])
+    @pytest.mark.parametrize("value", ["", "frozen"])
+    def test_an_empty_or_relative_path_is_refused_on_the_command_line(self, option, value, capsys):
+        with pytest.raises(SystemExit):
+            thrash_protect.create_argument_parser().parse_args([option, value])
+        assert "absolute" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("option", ["--log-file", "--state-file"])
+    @pytest.mark.parametrize("path", ["{tmp}/nosuch/file", "{tmp}"])
+    def test_an_unusable_path_stops_the_start(self, option, path, tmp_path):
+        """Otherwise the daemon dies at the first freeze, in the middle of the emergency."""
+        paths = {"--log-file": str(tmp_path / "log"), "--state-file": str(tmp_path / "state")}
+        paths[option] = path.format(tmp=tmp_path)
+        with (
+            patch("sys.argv", ["thrash-protect"]),
+            patch("thrash_protect.init_config"),
+            patch("thrash_protect.setup_logging"),
+            patch.object(thrash_protect.config, "log_file", paths["--log-file"]),
+            patch.object(thrash_protect.config, "state_file", paths["--state-file"]),
+            patch("thrash_protect.unfreeze_from_tmpfile") as recover,
+            patch("thrash_protect.thrash_protect") as run,
+            patch("thrash_protect.cleanup"),
+            pytest.raises(SystemExit, match=str(tmp_path)) as e,
+        ):
+            thrash_protect.main()
+        assert option in str(e.value)
+        recover.assert_not_called()
+        run.assert_not_called()
+
+    def test_the_cgroup_list_never_is_the_state_file(self):
+        for state, cgroups in [
+            ("/tmp/thrash-protect-frozen-pid-list", "/tmp/thrash-protect-frozen-cgroup-list"),
+            ("/x/thrash-protect-frozen-cgroup-list", "/x/thrash-protect-frozen-cgroup-list.cgroups"),
+            ("/x/one", "/x/one.cgroups"),
+            ("/x/two", "/x/two.cgroups"),
+        ]:
+            with patch.object(thrash_protect.config, "state_file", state):
+                assert thrash_protect.cgroup_state_file() == cgroups
+
+    def test_files_are_written_and_removed_there(self, paths):
+        log, state, cgroups = paths
+        thrash_protect._tp.frozen_cgroup_paths.add("/sys/fs/cgroup/a")
+        thrash_protect._write_log_entry("frozen", 100, False, [(100,)])
+        thrash_protect._update_frozen_pid_file([(100,)])
+        assert "frozen pid 100" in log.read_text()
+        assert state.read_text() == "100\n"
+        assert cgroups.read_text() == "/sys/fs/cgroup/a\n"
+        thrash_protect._tp.frozen_cgroup_paths.clear()
+        thrash_protect._update_frozen_pid_file([])
+        assert not state.exists()
+        assert not cgroups.exists()
+
+    @patch("thrash_protect.unfreeze_cgroup")
+    @patch("thrash_protect.kill")
+    def test_recovery_reads_them_from_there(self, kill, unfreeze_cgroup, paths):
+        _, state, cgroups = paths
+        state.write_text("1234\n")
+        cgroups.write_text("/sys/fs/cgroup/a\n")
+        thrash_protect.unfreeze_from_tmpfile()
+        kill.assert_called_once_with(1234, signal.SIGCONT)
+        unfreeze_cgroup.assert_called_once_with("/sys/fs/cgroup/a")
+
+    def test_cleanup_removes_them_there(self, paths):
+        _, state, cgroups = paths
+        state.write_text("1234\n")
+        cgroups.write_text("/sys/fs/cgroup/a\n")
+        thrash_protect.ThrashProtectState().cleanup()
+        assert not state.exists()
+        assert not cgroups.exists()
+
+    def _extra(self, script):
+        path = Path(__file__).parent.parent / "extras" / f"{script}.py"
+        spec = importlib.util.spec_from_file_location("extra", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    @pytest.mark.parametrize("script", ["waybar-thrash-protect", "sway-frozen-indicator"])
+    def test_the_extras_follow_the_state_file(self, script, monkeypatch):
+        monkeypatch.delenv("THRASH_PROTECT_STATE_FILE", raising=False)
+        assert self._extra(script).FROZEN_PID_FILE == "/tmp/thrash-protect-frozen-pid-list"
+        monkeypatch.setenv("THRASH_PROTECT_STATE_FILE", "frozen")  # the daemon ignores it too
+        assert self._extra(script).FROZEN_PID_FILE == "/tmp/thrash-protect-frozen-pid-list"
+        monkeypatch.setenv("THRASH_PROTECT_STATE_FILE", "/run/tp/frozen")
+        module = self._extra(script)
+        assert module.FROZEN_PID_FILE == "/run/tp/frozen"
+        if script.startswith("waybar"):
+            assert (module.WATCH_DIR, module.WATCH_FILENAME) == ("/run/tp", "frozen")
+
+    def test_waybar_waits_for_the_directory(self, monkeypatch, tmp_path):
+        state = tmp_path / "later" / "frozen"
+        monkeypatch.setenv("THRASH_PROTECT_STATE_FILE", str(state))
+        module = self._extra("waybar-thrash-protect")
+        monkeypatch.setattr(module, "OUTPUT_INTERVAL", 0.01)
+        monkeypatch.setattr(module, "get_process_name", lambda pid: "hog")
+        monkeypatch.setattr(module.signal, "signal", lambda *_: None)
+        lines = []
+
+        def output(text="", tooltip="", css_class=""):
+            lines.append(css_class)
+            if len(lines) == 2:
+                state.parent.mkdir()
+            elif len(lines) == 4:
+                state.write_text("1234\n")
+                state.unlink()  # so brief that only the watch sees it
+            elif len(lines) == 6:
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(module, "output", output)
+        with pytest.raises(KeyboardInterrupt):
+            module.main()
+        assert lines[:4] == [""] * 4
+        assert lines[5] == "recent"
 
 
 class TestFreezeBlacklist:

@@ -35,6 +35,7 @@ import os
 import random  ## for the test_mode
 import re
 import signal
+import sys
 import time
 from collections import deque, namedtuple
 from datetime import datetime
@@ -128,6 +129,12 @@ STATIC_WHITELIST = [
 ]
 
 
+# Defaults of log_file and state_file; for the cgroup list, see cgroup_state_file()
+LOG_FILE = "/var/log/thrash-protect.log"
+FROZEN_PID_FILE = "/tmp/thrash-protect-frozen-pid-list"
+FROZEN_CGROUP_FILE = "/tmp/thrash-protect-frozen-cgroup-list"
+
+
 def get_shells_from_etc() -> list[str]:
     """Read shell basenames from /etc/shells."""
     try:
@@ -175,6 +182,21 @@ def _parse_list(value: list[str] | str | None) -> list[str]:
     if not value or not str(value).strip():
         return []
     return str(value).split()
+
+
+def _parse_path(value: str | None) -> str:
+    """Parse a file name.  Refuses an empty or relative one: from a file or the environment, the default is kept."""
+    if not value or not os.path.isabs(str(value)):
+        raise ValueError("not an absolute path")
+    return str(value)
+
+
+def _path_argument(value: str) -> str:
+    """`_parse_path` for argparse, which shows the message of its own exception only."""
+    try:
+        return _parse_path(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"{e}: {value!r}") from None
 
 
 # Unified configuration schema
@@ -226,6 +248,8 @@ CONFIG_SCHEMA = {
     "fork_bomb_threshold": (int, "THRASH_PROTECT_FORK_BOMB_THRESHOLD", ["fork-bomb-threshold"]),
     "fork_bomb_hold": (float, "THRASH_PROTECT_FORK_BOMB_HOLD", ["fork-bomb-hold"]),
     "pgroup_share": (float, "THRASH_PROTECT_PGROUP_SHARE", ["pgroup-share"]),
+    "log_file": (_parse_path, "THRASH_PROTECT_LOG_FILE", ["log-file"]),
+    "state_file": (_parse_path, "THRASH_PROTECT_STATE_FILE", ["state-file"]),
 }
 
 
@@ -351,6 +375,8 @@ def get_defaults() -> dict[str, Any]:
         "fork_bomb_threshold": 300,  # Same-name process family size treated as a fork bomb; 0 disables
         "fork_bomb_hold": 60.0,  # Seconds a frozen fork bomb stays frozen
         "pgroup_share": 50.0,  # % of major faults that makes a process group the victim; 0 disables
+        "log_file": LOG_FILE,
+        "state_file": FROZEN_PID_FILE,
     }
 
 
@@ -789,6 +815,21 @@ Example usage:
         "since the previous sample, its exited children included.  A group holding a whitelisted "
         "process counts its faults divided by --whitelist-score-divider; the blacklist only ranks "
         "groups above PCT.  0 disables (default: 50)",
+    )
+    p.add_argument(
+        "--log-file",
+        dest="log_file",
+        type=_path_argument,
+        metavar="PATH",
+        help=f"Log each suspended and resumed process here (default: {LOG_FILE})",
+    )
+    p.add_argument(
+        "--state-file",
+        dest="state_file",
+        type=_path_argument,
+        metavar="PATH",
+        help="List the pids suspended right now here, for monitoring and for resuming them after a crash "
+        f"(default: {FROZEN_PID_FILE}).  The list of frozen cgroups goes beside it, as PATH.cgroups",
     )
 
     return p
@@ -2978,18 +3019,31 @@ def ignore_failure(method: Callable[..., Any]) -> Callable[..., None]:
     return _try_except_pass
 
 
-## hard coded logic as for now.  One state file and one log file.
+## One state file and one log file (config.state_file, config.log_file).
 ## state file can be monitored, i.e. through nagios.  todo: advanced logging
 
 
-FROZEN_PID_FILE = "/tmp/thrash-protect-frozen-pid-list"
-FROZEN_CGROUP_FILE = "/tmp/thrash-protect-frozen-cgroup-list"
-LOG_FILE = "/var/log/thrash-protect.log"
+def cgroup_state_file() -> str:
+    """The list of frozen cgroups, beside the list of frozen pids."""
+    return FROZEN_CGROUP_FILE if config.state_file == FROZEN_PID_FILE else config.state_file + ".cgroups"
+
+
+def check_paths() -> None:
+    """Exit if the log or state file can't be there.
+
+    Writing them at a freeze is not allowed to fail (see log_frozen), so
+    otherwise the daemon would die in the middle of the emergency.
+    """
+    for option, path in (("--log-file", config.log_file), ("--state-file", config.state_file)):
+        if os.path.isdir(path):
+            sys.exit(f"thrash-protect: {option}: {path} is a directory")
+        if not os.path.isdir(os.path.dirname(path)):
+            sys.exit(f"thrash-protect: {option}: no directory for {path}")
 
 
 def _write_log_entry(action: str, pid: int, log_user_data: bool, all_frozen: list[tuple[int, ...]]) -> None:
     """Write a log entry to the thrash-protect log file."""
-    with open(LOG_FILE, "ab") as logfile:
+    with open(config.log_file, "ab") as logfile:
         if log_user_data:
             logfile.write(
                 (
@@ -3011,21 +3065,21 @@ def _write_log_entry(action: str, pid: int, log_user_data: bool, all_frozen: lis
 def _update_frozen_pid_file(all_frozen: list[tuple[int, ...]]) -> None:
     """Update or remove the frozen PID list file and cgroup list file."""
     if all_frozen:
-        with open(FROZEN_PID_FILE, "w") as f:
+        with open(config.state_file, "w") as f:
             f.write(" ".join([" ".join([str(pid) for pid in pid_group]) for pid_group in all_frozen]) + "\n")
     else:
         try:
-            unlink(FROZEN_PID_FILE)
+            unlink(config.state_file)
         except (FileNotFoundError, OSError):
             pass
     # Also persist frozen cgroup paths for crash recovery
     if _tp.frozen_cgroup_paths:
-        with open(FROZEN_CGROUP_FILE, "w") as f:
+        with open(cgroup_state_file(), "w") as f:
             for path in _tp.frozen_cgroup_paths:
                 f.write(path + "\n")
     else:
         try:
-            unlink(FROZEN_CGROUP_FILE)
+            unlink(cgroup_state_file())
         except (FileNotFoundError, OSError):
             pass
 
@@ -3517,11 +3571,11 @@ class ThrashProtectState:
                     except ProcessLookupError:
                         pass
         try:
-            unlink(FROZEN_PID_FILE)
+            unlink(config.state_file)
         except FileNotFoundError:
             pass
         try:
-            unlink(FROZEN_CGROUP_FILE)
+            unlink(cgroup_state_file())
         except FileNotFoundError:
             pass
 
@@ -3616,7 +3670,7 @@ def unfreeze_from_tmpfile() -> None:
     go insta-thrashed, that would be quite bad indeed).
     """
     try:
-        with open(FROZEN_PID_FILE) as pidfile:
+        with open(config.state_file) as pidfile:
             logging.info("cleaning up - unfreezing pids from last run")
             pids_to_open = pidfile.read()
             for pid in pids_to_open.split():
@@ -3628,7 +3682,7 @@ def unfreeze_from_tmpfile() -> None:
         pass
     # Also unfreeze any cgroups from a previous run
     try:
-        with open(FROZEN_CGROUP_FILE) as cgfile:
+        with open(cgroup_state_file()) as cgfile:
             logging.info("cleaning up - unfreezing cgroups from last run")
             for line in cgfile:
                 path = line.strip()
@@ -3691,6 +3745,7 @@ def main() -> None:
     # Initialize configuration from all sources (CLI > file > env > defaults)
     init_config(args)
     setup_logging(debug=config.debug_logging)
+    check_paths()
 
     unfreeze_from_tmpfile()
 

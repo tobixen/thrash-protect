@@ -109,5 +109,11 @@ thrash-protect:
   # 0 makes the floor hold releases without suspending anything.
   # oom_floor_max_frozen: 3
 
+  # Where to log suspended and resumed processes, and where to list those
+  # suspended right now (the list of frozen cgroups goes beside it, as
+  # state_file.cgroups).  Absolute paths, in directories that exist.
+  # log_file: /var/log/thrash-protect.log
+  # state_file: /tmp/thrash-protect-frozen-pid-list
+
   # Pretend thrashing every 2^N iterations, for testing (default: 0 = disabled)
   # test_mode: 0

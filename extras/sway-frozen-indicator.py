@@ -13,12 +13,15 @@ No external Python dependencies (stdlib only).
 
 import json
 import logging
+import os
 import signal
 import subprocess
 import sys
 import time
 
-FROZEN_PID_FILE = "/tmp/thrash-protect-frozen-pid-list"
+FROZEN_PID_FILE = os.environ.get("THRASH_PROTECT_STATE_FILE", "")
+if not os.path.isabs(FROZEN_PID_FILE):  # thrash-protect ignores it too
+    FROZEN_PID_FILE = "/tmp/thrash-protect-frozen-pid-list"
 POLL_INTERVAL = 1  # seconds
 
 FROZEN = "[FROZEN]"

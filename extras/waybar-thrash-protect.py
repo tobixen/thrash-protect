@@ -29,9 +29,10 @@ import struct
 import sys
 import time
 
-FROZEN_PID_FILE = "/tmp/thrash-protect-frozen-pid-list"
-WATCH_DIR = "/tmp"
-WATCH_FILENAME = "thrash-protect-frozen-pid-list"
+FROZEN_PID_FILE = os.environ.get("THRASH_PROTECT_STATE_FILE", "")
+if not os.path.isabs(FROZEN_PID_FILE):  # thrash-protect ignores it too
+    FROZEN_PID_FILE = "/tmp/thrash-protect-frozen-pid-list"
+WATCH_DIR, WATCH_FILENAME = os.path.split(FROZEN_PID_FILE)
 RECENT_ACTIVITY_WINDOW = 10  # seconds
 OUTPUT_INTERVAL = 1  # seconds between waybar JSON lines
 
@@ -59,6 +60,15 @@ def _inotify_add_watch(fd, path, mask):
         errno = ctypes.get_errno()
         raise OSError(errno, os.strerror(errno))
     return wd
+
+
+def _watch_directory(fd):
+    """Watch the state file's directory; False if it is not there yet."""
+    try:
+        _inotify_add_watch(fd, WATCH_DIR, IN_CREATE | IN_DELETE | IN_MODIFY | IN_MOVED_TO | IN_MOVED_FROM)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
 
 
 def _drain_inotify_events(fd):
@@ -117,16 +127,13 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 
     inotify_fd = _inotify_init()
-    _inotify_add_watch(
-        inotify_fd,
-        WATCH_DIR,
-        IN_CREATE | IN_DELETE | IN_MODIFY | IN_MOVED_TO | IN_MOVED_FROM,
-    )
+    watching = False
 
     last_active = 0.0  # timestamp of last time we saw activity
     next_output = 0.0
 
     while True:
+        watching = watching or _watch_directory(inotify_fd)
         now = time.time()
         wait = max(0, next_output - now)
 
