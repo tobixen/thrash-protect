@@ -977,12 +977,25 @@ def _paced_count(pids: tuple[int, ...] | list[int]) -> int:
     return len(pids) if _is_jobctrl_chain(pids) else 0
 
 
+def set_fork_bomb_oom_score(pid: int) -> None:
+    """Make pid the kernel OOM killer's first choice, ignoring failure.
+
+    Used for every process in a suspected fork bomb, including children
+    that were forked between the scan and the SIGSTOP.
+    """
+    try:
+        with open("/proc/%d/oom_score_adj" % pid, "w") as f:
+            f.write("1000")
+    except OSError:
+        pass
+
 def stop_descendants(pids: tuple[int, ...]) -> list[int]:
     """SIGSTOP every descendant of the (already stopped) pids.
 
     A stopped process cannot fork, so walking the tree top-down after
     stopping each level catches everything forked since the pids were
-    selected.  Bounded by MAX_FORK_BOMB_CHASE.
+    selected.  Bounded by MAX_FORK_BOMB_CHASE.  Each stopped child is also
+    marked for the kernel OOM killer, as it is part of the bomb too.
     """
     stopped: list[int] = []
     seen = set(pids)
@@ -1003,6 +1016,7 @@ def stop_descendants(pids: tuple[int, ...]) -> list[int]:
                     kill(child, signal.SIGSTOP)
                 except ProcessLookupError:
                     continue
+                set_fork_bomb_oom_score(child)
                 stopped.append(child)
                 queue.append(child)
     return stopped
@@ -2541,23 +2555,29 @@ class ForkBombProcessSelector(ProcessSelector):
     groups processes into families: a process belongs to the family of its
     parent when both have the same name, and orphans of the same name share
     a family per subreaper and cgroup.  A family of fork_bomb_threshold members or more
-    that has grown by a tenth of that since the previous scan is taken for a
-    fork bomb.  A big but steady pool, such as a prefork server's workers,
-    is left alone.  The family's leaves - members with no children in it -
-    are frozen, at most MAX_FORK_BOMB_FREEZE at a time, and freeze_something()
-    then stops whatever they forked meanwhile.  They stay frozen for
-    fork_bomb_hold seconds.  Freezing the leaf of a chain
-    of nested scripts stops the chain from growing.  The whole family also
-    gets oom_score_adj 1000, which is never reverted, so the kernel OOM
-    killer, if it comes to that, kills the fork bomb rather than everything
-    else on the box.
+    that has grown by a tenth of that since an older sample is taken for a
+    fork bomb.  Comparing with a low-water baseline instead of the previous
+    scan also catches a slow chain that adds only a few processes per scan.
+    A big but steady pool, such as a prefork server's workers, is left alone.
+    The family's leaves - members with no children in it - are frozen, at
+    most MAX_FORK_BOMB_FREEZE at a time, and freeze_something() then stops
+    whatever they forked meanwhile.  They stay frozen for fork_bomb_hold
+    seconds.  Freezing the leaf of a chain of nested scripts stops the chain
+    from growing.  The whole family, including children stopped after the
+    scan, also gets oom_score_adj 1000, which is never reverted, so the
+    kernel OOM killer, if it comes to that, kills the fork bomb rather than
+    everything else on the box.
     """
 
     def __init__(self) -> None:
         self.adjusted: set[int] = set()
         ## Number of processes at the last scan that found nothing
         self.quiet_count: int | None = None
-        ## Sizes of the big families at the previous scan
+        ## Low-water baseline of each big family's size.  Growth is measured
+        ## against this instead of the previous scan: a slow chain can add
+        ## fewer than threshold // 10 processes between two scans and still
+        ## grow into a fork bomb.  A family that shrinks lowers its baseline,
+        ## and one that vanishes is forgotten.
         self.family_sizes: dict[tuple[str, int, int, str | None], int] = {}
 
     def scan(self) -> tuple[int, ...] | None:
@@ -2630,11 +2650,16 @@ class ForkBombProcessSelector(ProcessSelector):
                     families.setdefault((*key3, root_cgroups[root]), []).append(pid)
 
         previous = self.family_sizes
-        self.family_sizes = {k: len(v) for k, v in families.items() if len(v) >= threshold // 2}
+        sizes = {k: len(v) for k, v in families.items() if len(v) >= threshold // 2}
+        self.family_sizes = {
+            k: min(size, previous[k]) if k in previous else size
+            for k, size in sizes.items()
+        }
+        growth = max(1, threshold // 10)
         growing = [
             (k, v)
             for k, v in families.items()
-            if len(v) >= threshold and len(v) - previous.get(k, len(v)) >= threshold // 10
+            if len(v) >= threshold and len(v) - self.family_sizes[k] >= growth
         ]
         if not growing:
             ## a fork bomb seen for the first time will have grown the box
@@ -2662,11 +2687,7 @@ class ForkBombProcessSelector(ProcessSelector):
             % (len(members), key[0], len(leaves))
         )
         for pid in member_set - self.adjusted:
-            try:
-                with open("/proc/%d/oom_score_adj" % pid, "w") as f:
-                    f.write("1000")
-            except OSError:
-                continue
+            set_fork_bomb_oom_score(pid)
             self.adjusted.add(pid)
         self.adjusted &= set(procs)
         return ForkBombPids(leaves)
@@ -3434,6 +3455,8 @@ class ThrashProtectState:
             except ProcessLookupError:
                 continue
         if isinstance(selected, ForkBombPids):
+            for pid_to_freeze in pids_to_freeze:
+                set_fork_bomb_oom_score(pid_to_freeze)
             pids_to_freeze += tuple(stop_descendants(pids_to_freeze))
         # Check if already frozen (avoid duplicates)
         if not any(item[0] == "sigstop" and item[1] == pids_to_freeze for item in self.frozen_items):

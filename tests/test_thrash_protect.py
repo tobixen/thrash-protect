@@ -4308,6 +4308,31 @@ class TestForkBombSelector:
     def test_first_sighting_waits_for_growth(self):
         assert self._run(self._chain(), before={}) == (None, set())
 
+    def test_slow_growth_is_detected_across_scans(self):
+        """A slow chain adds fewer than threshold // 10 processes between
+        scans.  Growth must accumulate against an older sample so it is still
+        caught once the family has grown enough overall."""
+        thrash_protect.init_config(argparse.Namespace(config=None, fork_bomb_threshold=100))
+        selector = thrash_protect.ForkBombProcessSelector()
+        procs = self._desktop()
+        procs[1000] = ("bash", 20)
+        procs.update({pid: ("bash", pid - 1) for pid in range(1001, 1100)})
+        assert self._scan(selector, procs) == (None, set())
+        last = 1099
+        extra = 2000
+        result = (None, set())
+        for _ in range(3):
+            for _ in range(4):
+                last += 1
+                procs[last] = ("bash", last - 1)
+            ## Unrelated processes grow the box past the cheap count gate,
+            ## so every round is a full scan (each chain growth is only 4).
+            for _ in range(50):
+                procs[extra] = ("unrelated-%d" % extra, 10)
+                extra += 1
+            result = self._scan(selector, procs)
+        assert result[0] == (last,)
+
     def test_zombies_are_no_family(self):
         procs = self._desktop()
         procs[500] = ("worker", 10)
@@ -4357,6 +4382,26 @@ class TestForkBombSelector:
         assert {c.args[0] for c in kill.call_args_list} == {1499, 1500, 1501, 1502}
         sleep.assert_not_called()
         assert thrash_protect._tp.frozen_items == [("sigstop", frozen)]
+
+    @patch("thrash_protect.log_frozen")
+    @patch("thrash_protect.time.sleep")
+    @patch("thrash_protect.kill")
+    def test_chased_descendants_get_oom_score_adj(self, kill, sleep, _log):
+        """Children forked between the scan and the SIGSTOP are part of the
+        fork bomb too and must also be the kernel OOM killer's first choice."""
+        children = {1499: "1500 ", 1500: "1501 1502 ", 1501: "", 1502: ""}
+        files = {"/proc/%d/task/%d/children" % (p, p): c.encode() for p, c in children.items()}
+        mockup = FileMockup(files)
+        with patch("thrash_protect.open", new=mockup.open):
+            with patch(
+                "thrash_protect.glob.glob",
+                side_effect=lambda pat: [f for f in files if f.startswith(pat.split("*")[0])],
+            ):
+                with patch("thrash_protect.should_use_cgroup_freeze", return_value=None):
+                    frozen = thrash_protect.freeze_something(thrash_protect.ForkBombPids((1499,)))
+        adjusted = {int(fn.split("/")[2]) for fn in mockup.file_mocks if fn.endswith("/oom_score_adj")}
+        assert adjusted == {1499, 1500, 1501, 1502}
+        assert set(frozen) == adjusted
 
     @patch("thrash_protect.log_unfrozen")
     @patch("thrash_protect.time.sleep")
