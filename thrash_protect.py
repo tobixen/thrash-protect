@@ -40,7 +40,7 @@ import time
 from collections import deque, namedtuple
 from datetime import datetime
 from os import getenv, getpid, getppid, kill, unlink
-from subprocess import check_output
+from subprocess import TimeoutExpired, check_output
 from typing import Any, Callable
 
 # Optional imports with graceful fallback
@@ -2993,17 +2993,29 @@ def get_date_string() -> str:
         return str(time.time())
 
 
+## Seconds to wait for ps.  It can hang on a process that is stuck, and the
+## stop signals are looked for only once it is done.
+PS_TIMEOUT = 2
+
+
 ## returns string with detailed process information
 def get_process_info(pid: int) -> str:
     try:
         ## TODO: we should fetch this information from /proc filesystem instead of using ps
-        info = check_output(["ps", "-p", str(pid), "uf"]).decode("utf-8", "ignore")
+        ## ps inherits the blocked stop signals (see block_stop_signals()).
+        ## Unblocking them takes a preexec_fn, thus a real fork() instead of a
+        ## vfork(), which may fail when memory is short.  The timeout uses
+        ## SIGKILL, so it does without.
+        info = check_output(["ps", "-p", str(pid), "uf"], timeout=PS_TIMEOUT).decode("utf-8", "ignore")
         info = info.split("\n")[1]
         info = info.split()
         if len(info) >= 4:
             return "u:%10s  CPU:%5s%%  MEM:%5s%%  CMD: %s" % (info[0], info[2], info[3], " ".join(info[10:]))
         else:
             return "No information available, the process was probably killed or 'ps' returns unexpected output."
+    except TimeoutExpired:
+        logging.info("Could not fetch process user information, ps took too long")
+        return "problem fetching process information"
     except Exception:
         logging.info("Could not fetch process user information, the process is probably gone")
         return "problem fetching process information"
@@ -3216,6 +3228,10 @@ class FreezeBlacklist:
         self.entries.clear()
 
 
+## SIGINT and SIGHUP are Ctrl-C and a closed terminal, when started by hand.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
 class ThrashProtectState:
     """Encapsulates the runtime state of thrash-protect.
 
@@ -3246,6 +3262,9 @@ class ThrashProtectState:
         # Lazily cached cgroup path for our own process.
         # Sentinel "_unset" distinguishes "not computed" from None (no cgroup).
         self._own_cgroup_path: str | None = "_unset"
+        ## The signals stop_requested() looks for, and the one that has come.
+        self.stop_signals: set[signal.Signals] = set()
+        self.stop_signal: int | None = None
 
     def reset(self) -> None:
         """Reset all state (useful for testing)."""
@@ -3262,6 +3281,37 @@ class ThrashProtectState:
         self.next_swap_reprobe = time.monotonic() + SWAP_REPROBE_INTERVAL
         self.zram_writeback = {}
         self._own_cgroup_path = "_unset"
+        self.stop_signals = set()
+        self.stop_signal = None
+
+    def block_stop_signals(self) -> None:
+        """Keep the STOP_SIGNALS pending until the main loop asks for them.
+
+        Whatever the signal interrupted - a SIGSTOP not yet recorded in
+        frozen_items, an item taken off it but not yet resumed, cleanup() -
+        would leave processes suspended.  Blocked, it can't interrupt
+        anything, so there is no handler and no exception to get right.
+        They stay blocked until the process exits, so another signal can't
+        interrupt cleanup() either.
+        """
+        ## A blocked signal is kept pending even if it is ignored.  SIGINT is
+        ## ignored in the background jobs of a shell script, SIGHUP under nohup.
+        self.stop_signals = {s for s in STOP_SIGNALS if signal.getsignal(s) != signal.SIG_IGN}
+        signal.pthread_sigmask(signal.SIG_BLOCK, self.stop_signals)
+
+    def pause(self, seconds: float) -> None:
+        """Sleep, but not past a request to stop."""
+        if not self.stop_signals:
+            time.sleep(seconds)
+        elif self.stop_signal is None:
+            received = signal.sigtimedwait(self.stop_signals, seconds)
+            if received:
+                self.stop_signal = received.si_signo
+
+    def stop_requested(self) -> bool:
+        if self.stop_signals:
+            self.pause(0)
+        return self.stop_signal is not None
 
     def _init_floor_state(self) -> None:
         ## The floor targets the biggest memory consumer directly: at the floor
@@ -3388,6 +3438,8 @@ class ThrashProtectState:
         if getpid() in pids_to_freeze:
             logging.error("Oups.  Own pid is next on the list of processes to freeze.  This is very bad.  Skipping.")
             return ()
+        if self.stop_requested():
+            return ()
 
         targets = signal_targets(pids_to_freeze)
         if not targets:
@@ -3421,6 +3473,10 @@ class ThrashProtectState:
             for pid_to_freeze in pids_to_freeze:
                 logging.info("froze pid %s (via cgroup)" % str(pid_to_freeze))
                 log_frozen(pid_to_freeze)
+                ## The first entry persisted the whole item.  Logging hundreds of
+                ## pids may outlast the patience of whoever is stopping us.
+                if self.stop_requested():
+                    break
             return pids_to_freeze
 
         # Use SIGSTOP (original behavior)
@@ -3430,10 +3486,14 @@ class ThrashProtectState:
                 debug_check_state(pid_to_freeze, 0)
                 kill(pid_to_freeze, signal.SIGSTOP)
                 if i < paced:
-                    time.sleep(config.max_acceptable_time_delta / 3)
+                    self.pause(config.max_acceptable_time_delta / 3)
             except ProcessLookupError:
-                continue
-        if isinstance(selected, ForkBombPids):
+                pass
+            ## Without the pause a shell would see its job stop.  cleanup()
+            ## resumes the whole item, stopped or not.
+            if self.stop_requested():
+                break
+        if isinstance(selected, ForkBombPids) and not self.stop_requested():
             pids_to_freeze += tuple(stop_descendants(pids_to_freeze))
         # Check if already frozen (avoid duplicates)
         if not any(item[0] == "sigstop" and item[1] == pids_to_freeze for item in self.frozen_items):
@@ -3446,6 +3506,8 @@ class ThrashProtectState:
             ## Perhaps we should even fork it out.
             logging.info("froze pid %s" % str(pid_to_freeze))
             log_frozen(pid_to_freeze)
+            if self.stop_requested():
+                break
         return pids_to_freeze
 
     def _hold(self, item: tuple[str, ...]) -> None:
@@ -3540,13 +3602,15 @@ class ThrashProtectState:
                     debug_check_state(pid_to_unfreeze, 1)
                     kill(pid_to_unfreeze, signal.SIGCONT)
                     if paced and i <= paced:
-                        time.sleep(config.max_acceptable_time_delta)
+                        self.pause(config.max_acceptable_time_delta)
                 except ProcessLookupError:
                     ## ignore failure
                     pass
 
         for pid_to_unfreeze in pids_to_unfreeze:
             log_unfrozen(pid_to_unfreeze)
+            if self.stop_requested():
+                break
 
         self.num_unfreezes += 1
         if isinstance(stored_pids, ProcessGroupPids):
@@ -3555,32 +3619,41 @@ class ThrashProtectState:
         return pids_to_unfreeze
 
     def cleanup(self) -> None:
-        """Clean up if exiting due to an exception."""
+        """Resume everything, before exiting.
+
+        What can't be resumed stays in the state files, for the next start.
+        """
+        if self.frozen_items:
+            logging.info("exiting - resuming pids %s", self.get_all_frozen_pids())
         self.oom_hold_counter = 0
         self.freeze_blacklist.clear()
-        self.frozen_cgroup_paths.clear()
         self.held_until.clear()
+        left: list[tuple[str, ...]] = []
         for item in self.frozen_items:
             item_type, cgroup_path, pids = unpack_frozen_item(item)
             if item_type == "cgroup":
-                unfreeze_cgroup(cgroup_path)
+                # A cgroup that has vanished has no processes left to resume
+                if not unfreeze_cgroup(cgroup_path) and os.path.isdir(cgroup_path):
+                    left.append(item)
             else:  # sigstop
+                failed = []
                 for pid_to_unfreeze in reversed(signal_targets(normalize_pids(pids))):
                     try:
                         kill(pid_to_unfreeze, signal.SIGCONT)
                     except ProcessLookupError:
                         pass
-        try:
-            unlink(config.state_file)
-        except FileNotFoundError:
-            pass
-        try:
-            unlink(cgroup_state_file())
-        except FileNotFoundError:
-            pass
+                    except OSError as e:
+                        logging.warning("failed to resume pid %s: %s", pid_to_unfreeze, e)
+                        failed.insert(0, pid_to_unfreeze)
+                if failed:
+                    left.append(("sigstop", tuple(failed)))
+        self.frozen_items[:] = left
+        self.frozen_cgroup_paths.clear()
+        self.frozen_cgroup_paths.update(item[1] for item in left if item[0] == "cgroup")
+        _update_frozen_pid_file(self.get_all_frozen_pids())
 
     def run(self, args: argparse.Namespace | None = None) -> None:
-        """Main thrash-protect loop."""
+        """Main thrash-protect loop, until a stop is requested."""
         current = SystemState()
 
         ## A best-effort attempt on running mlockall()
@@ -3597,7 +3670,7 @@ class ThrashProtectState:
                 exc_info=False,
             )
 
-        while True:
+        while not self.stop_requested():
             prev = current
             current = SystemState()
             busy = current.check_thrashing(prev)
@@ -3654,7 +3727,7 @@ class ThrashProtectState:
             if current.check_delay() and not busy:
                 sleep_interval = current.get_sleep_interval()
                 logging.debug("going to sleep %s" % sleep_interval)
-                time.sleep(sleep_interval)
+                self.pause(sleep_interval)
                 current.check_delay(sleep_interval)
 
 
@@ -3678,6 +3751,8 @@ def unfreeze_from_tmpfile() -> None:
                     kill(int(pid), signal.SIGCONT)
                 except (ProcessLookupError, ValueError):
                     pass
+                except OSError as e:
+                    logging.warning("failed to resume pid %s: %s", pid, e)
     except FileNotFoundError:
         pass
     # Also unfreeze any cgroups from a previous run
@@ -3747,12 +3822,16 @@ def main() -> None:
     setup_logging(debug=config.debug_logging)
     check_paths()
 
+    _tp.block_stop_signals()
     unfreeze_from_tmpfile()
 
     try:
         thrash_protect(args)
     finally:
         cleanup()
+    ## systemd takes 0 for a clean stop; for the others, what a shell reports
+    if _tp.stop_signal not in (None, signal.SIGTERM):
+        sys.exit(128 + _tp.stop_signal)
 
 
 if __name__ == "__main__":

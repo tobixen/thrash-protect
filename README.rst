@@ -408,9 +408,6 @@ Some things that SHOULD be fixed before 1.0 is released:
 -  Support configuration through command line switches as well as through
    a config file.  Fix official usage documentation to be availabe at --help.
 
--  Graceful handling of SIGTERM (any suspended processes should be
-   reanimated)
-
 -  Recovery on restart (read status file and resume any suspended
    processes)
 
