@@ -2683,14 +2683,14 @@ class ProcessGroupPids(tuple):
     pgid: int = 0
 
 
-def signal_targets(pids: tuple[int, ...]) -> tuple[int, ...]:
+def signal_targets(pids: tuple[int, ...], resume: bool = False) -> tuple[int, ...]:
     """The pids of a frozen item that are to be signalled now.
 
     A process group item may be refrozen or resumed long after it was
     selected.  By then a member may have exited and its pid been reused by
     an unrelated process, so only members still in the group are kept.
     The shells above the group are kept as they are.  If no member is left,
-    nothing is.
+    there is nothing to freeze, but the shells still have to be resumed.
     """
     if not isinstance(pids, ProcessGroupPids) or not pids.pgid:
         return pids
@@ -2700,8 +2700,9 @@ def signal_targets(pids: tuple[int, ...]) -> tuple[int, ...]:
         stats = reader.readStat(pid)
         if stats and stats.pgrp == pids.pgid:
             members.append(pid)
-    ret = ProcessGroupPids(pids[: pids.paced] + tuple(members) if members else ())
-    ret.paced = pids.paced if members else 0
+    keep = bool(members) or resume
+    ret = ProcessGroupPids(pids[: pids.paced] + tuple(members) if keep else ())
+    ret.paced = pids.paced if keep else 0
     ret.pgid = pids.pgid
     return ret
 
@@ -3593,7 +3594,7 @@ class ThrashProtectState:
             logging.info("unfreezing pids %s", pids_to_unfreeze)
             ## Resumed in reverse: a pause after the topmost member of a
             ## process group, and after each shell above it.
-            targets = signal_targets(stored_pids)
+            targets = signal_targets(stored_pids, resume=True)
             paced = _paced_count(targets)
             for i in reversed(range(len(targets))):
                 pid_to_unfreeze = targets[i]
@@ -3637,7 +3638,7 @@ class ThrashProtectState:
                     left.append(item)
             else:  # sigstop
                 failed = []
-                for pid_to_unfreeze in reversed(signal_targets(normalize_pids(pids))):
+                for pid_to_unfreeze in reversed(signal_targets(normalize_pids(pids), resume=True)):
                     try:
                         kill(pid_to_unfreeze, signal.SIGCONT)
                     except ProcessLookupError:

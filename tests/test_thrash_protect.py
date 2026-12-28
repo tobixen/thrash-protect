@@ -4947,6 +4947,26 @@ class TestProcessGroupSelector:
             selected = thrash_protect.BlacklistProcessSelector(blacklist).scan()
         assert isinstance(selected, thrash_protect.ProcessGroupPids) and selected.paced == 1
 
+    @patch("thrash_protect.log_frozen")
+    @patch("thrash_protect.log_unfrozen")
+    @patch("thrash_protect.unlink")
+    @patch("thrash_protect.time.sleep")
+    @patch("thrash_protect.kill")
+    @pytest.mark.parametrize("resume", ["unfreeze_something", "cleanup"])
+    def test_the_shell_is_resumed_when_the_group_is_gone(self, kill, _sleep, _unlink, _unfrozen, _frozen, resume):
+        """The OOM killer may take the suspended group, but not the shell above it."""
+        pids = thrash_protect.ProcessGroupPids((100, 400, 401))
+        pids.paced = 1
+        pids.pgid = 400
+        tp = thrash_protect._tp
+        with self._members({100: 100, 400: 400, 401: 400}):
+            with patch("thrash_protect.should_use_cgroup_freeze", return_value=None):
+                tp.freeze_something(pids)
+        kill.reset_mock()
+        with self._members({100: 100}):
+            getattr(tp, resume)()
+        assert [c.args for c in kill.call_args_list] == [(100, signal.SIGCONT)]
+
 
 ## Runs the real main() with everything that detects and selects replaced:
 ## the only processes it can suspend are the ones named on the command line,
