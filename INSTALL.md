@@ -227,15 +227,13 @@ absolute and the directory must exist, or thrash-protect refuses to start.
 Checks that name the old path, like those in the puppet templates here, have
 to be changed too: that file being absent then says nothing.
 
-Stopping thrash-protect does not resume what it has suspended; the next run
-does, from the state file it is told to use.  So when you change the path,
-stop thrash-protect first and resume what the old file lists, if it exists:
-
-    kill -CONT $(cat /tmp/thrash-protect-frozen-pid-list)
-
-With frozen cgroups there is a list of those as well,
-`/tmp/thrash-protect-frozen-cgroup-list` (or `STATE_FILE.cgroups` where the
-path was changed before); write `0` to `cgroup.freeze` in each.
+Stopping thrash-protect (SIGTERM, SIGINT or SIGHUP) resumes everything it
+has suspended and removes the file.  After a SIGKILL the next run does it, from
+the state file it is told to use.  Version 1.1.2 and older resume nothing
+when stopped, so if you upgrade from one of those and set a new path in the
+same go, first stop it and resume what the old files list, if they exist:
+`kill -CONT` the pids in `/tmp/thrash-protect-frozen-pid-list`, and write `0`
+to `cgroup.freeze` in each directory in `/tmp/thrash-protect-frozen-cgroup-list`.
 
 nrpe-scripts and icinga-configuration may be done available on request.
 

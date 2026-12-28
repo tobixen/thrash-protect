@@ -189,6 +189,12 @@ uninstalled package had left its `*.dist-info` behind reported that package's
 version rather than its own, which also kept the diagnostic logging for
 development builds switched off.  The version set at install time now wins.
 
+Stopping thrash-protect (`systemctl stop`, or a plain `kill`) while something
+was suspended left it suspended until the next start.  On SIGTERM it now
+resumes everything and removes its state files before it exits, and likewise
+on SIGHUP, when the terminal it runs in is closed.  Ctrl-C did that already,
+but could miss a process being suspended at that very moment.
+
 ### Changed
 
 Informational messages are now logged by default.  Without `--diagnostic` the

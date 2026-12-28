@@ -7,6 +7,8 @@ import json
 import logging
 import os
 import signal
+import subprocess
+import sys
 import tempfile
 import time
 from io import BytesIO, StringIO
@@ -34,6 +36,8 @@ def reset_global_state(monkeypatch):
     settings, which extras/README.md tells desktop users to export, are left out.
     """
     thrash_protect._tp.reset()
+    ## main() blocks the stop signals for good
+    signal_mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     for name in [n for n in os.environ if n.startswith("THRASH_PROTECT_")]:
         monkeypatch.delenv(name)
     with patch("thrash_protect.detect_swap_storage_type", return_value=None):
@@ -48,6 +52,7 @@ def reset_global_state(monkeypatch):
                     with patch("thrash_protect.getppid", return_value=4194306):
                         yield
     # Clean up after test
+    signal.pthread_sigmask(signal.SIG_SETMASK, signal_mask)
     thrash_protect._tp.reset()
 
 
@@ -2743,6 +2748,23 @@ class TestCgroupFreezeBugFixes:
         mock_unfreeze.assert_not_called()
 
     @patch("thrash_protect.kill")
+    def test_unfreeze_from_tmpfile_goes_on_after_an_error(self, kill, caplog):
+        """A pid that may not be signalled must not stop the rest from being
+        resumed, or every restart by systemd would end at the same pid.
+        """
+
+        def deny_400(pid, sig):
+            if pid == 400:
+                raise PermissionError(1, "Operation not permitted")
+
+        kill.side_effect = deny_400
+        files = {thrash_protect.FROZEN_PID_FILE: b"400 100\n"}
+        with patch("thrash_protect.open", new=FileMockup(files).open):
+            thrash_protect.unfreeze_from_tmpfile()
+        assert [call.args for call in kill.call_args_list] == [(400, signal.SIGCONT), (100, signal.SIGCONT)]
+        assert "failed to resume pid 400" in caplog.text
+
+    @patch("thrash_protect.kill")
     def test_unfreeze_from_tmpfile_stale_pids(self, kill):
         """Test that stale PIDs (from reboot) don't crash unfreeze_from_tmpfile."""
         kill.side_effect = ProcessLookupError("No such process")
@@ -2883,6 +2905,35 @@ class TestConfigurablePaths:
         thrash_protect.ThrashProtectState().cleanup()
         assert not state.exists()
         assert not cgroups.exists()
+
+    def test_cleanup_keeps_listing_what_it_could_not_resume(self, paths, tmp_path):
+        """The next start tries again.  A process or cgroup that is gone needs no resuming."""
+        _, state, cgroups = paths
+        stuck = tmp_path / "stuck"
+        stuck.mkdir()
+        gone = tmp_path / "gone"
+        thrash_protect._tp.frozen_items = [
+            ("sigstop", (10, 20, 30)),
+            ("cgroup", str(stuck), (40,)),
+            ("cgroup", str(gone), (50,)),
+            ("sigstop", (60,)),
+        ]
+        thrash_protect._tp.frozen_cgroup_paths.update([str(stuck), str(gone)])
+        state.write_text("10 20 30 40 50 60\n")
+        cgroups.write_text(f"{stuck}\n{gone}\n")
+
+        def fail(pid, sig):
+            if pid in (20, 30):
+                raise PermissionError if pid == 20 else ProcessLookupError
+
+        with (
+            patch("thrash_protect.kill", side_effect=fail) as kill,
+            patch("thrash_protect.unfreeze_cgroup", return_value=False),
+        ):
+            thrash_protect.cleanup()
+        assert [c.args[0] for c in kill.call_args_list] == [30, 20, 10, 60]
+        assert state.read_text() == "20 40\n"
+        assert cgroups.read_text() == f"{stuck}\n"
 
     def _extra(self, script):
         path = Path(__file__).parent.parent / "extras" / f"{script}.py"
@@ -4895,3 +4946,228 @@ class TestProcessGroupSelector:
         ):
             selected = thrash_protect.BlacklistProcessSelector(blacklist).scan()
         assert isinstance(selected, thrash_protect.ProcessGroupPids) and selected.paced == 1
+
+    @patch("thrash_protect.log_frozen")
+    @patch("thrash_protect.log_unfrozen")
+    @patch("thrash_protect.unlink")
+    @patch("thrash_protect.time.sleep")
+    @patch("thrash_protect.kill")
+    @pytest.mark.parametrize("resume", ["unfreeze_something", "cleanup"])
+    def test_the_shell_is_resumed_when_the_group_is_gone(self, kill, _sleep, _unlink, _unfrozen, _frozen, resume):
+        """The OOM killer may take the suspended group, but not the shell above it."""
+        pids = thrash_protect.ProcessGroupPids((100, 400, 401))
+        pids.paced = 1
+        pids.pgid = 400
+        tp = thrash_protect._tp
+        with self._members({100: 100, 400: 400, 401: 400}):
+            with patch("thrash_protect.should_use_cgroup_freeze", return_value=None):
+                tp.freeze_something(pids)
+        kill.reset_mock()
+        with self._members({100: 100}):
+            getattr(tp, resume)()
+        assert [c.args for c in kill.call_args_list] == [(100, signal.SIGCONT)]
+
+
+## Runs the real main() with everything that detects and selects replaced:
+## the only processes it can suspend are the ones named on the command line,
+## and the "cgroup" is an ordinary directory.
+STOP_DRIVER = """
+import os, signal, sys
+import thrash_protect as tp
+
+signal_at, cgroup, in_cgroup, *group = sys.argv[1:7]
+del sys.argv[1:7]
+in_cgroup = int(in_cgroup)
+group = tp.ProcessGroupPids(map(int, group))
+group.pgid = group[0]
+todo = [group, (in_cgroup,)]
+allowed = {*group, in_cgroup}
+
+def stop_me(point):
+    if point == signal_at:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+def kill(pid, sig):
+    assert pid in allowed
+    os.kill(pid, sig)
+    stop_me(signal.Signals(sig).name)
+
+class Selector:
+    def scan(self):
+        return todo.pop(0)
+    def update(self, prev, cur):
+        pass
+
+write_log_entry = tp._write_log_entry
+def log(*args):
+    write_log_entry(*args)
+    stop_me("log")
+
+tp.kill = kill
+tp._write_log_entry = log
+tp.should_use_cgroup_freeze = lambda pid: cgroup if pid == in_cgroup else None
+tp.SystemState.check_thrashing = lambda self, prev: bool(todo)
+tp._tp.may_unfreeze = lambda cooldown: signal_at == "SIGCONT"
+init_config = tp.init_config
+def init(args):
+    init_config(args)
+    ## init_config() makes a real selector
+    tp._tp.process_selector = Selector()
+
+tp.init_config = init
+tp.main()
+"""
+
+
+class TestStop:
+    """A stopped daemon leaves nothing suspended, whenever the signal comes."""
+
+    @pytest.fixture
+    def victims(self):
+        """A process group of three, and one process outside it."""
+        procs = [subprocess.Popen(["sleep", "300"], preexec_fn=lambda: os.setpgid(0, 0))]
+        try:
+            leader = procs[0].pid
+            for _ in range(2):
+                procs.append(subprocess.Popen(["sleep", "300"], preexec_fn=lambda: os.setpgid(0, leader)))
+            procs.append(subprocess.Popen(["sleep", "300"], start_new_session=True))
+            yield [p.pid for p in procs]
+        finally:
+            for p in procs:
+                p.kill()
+                p.wait()
+
+    @pytest.fixture
+    def start(self, victims, tmp_path):
+        (tmp_path / "cgroup").mkdir()
+        (tmp_path / "config.json").write_text("{}")
+        procs = []
+
+        def start(signal_at="", **kwargs):
+            *group, in_cgroup = victims
+            args = [signal_at, tmp_path / "cgroup", in_cgroup, *group]
+            args += ["--config", tmp_path / "config.json", "--no-oom-protection"]
+            ## far longer than _finish() waits
+            args += ["--interval", "600"]
+            args += ["--log-file", tmp_path / "log", "--state-file", tmp_path / "state"]
+            ## pytest itself may have been started with some of them ignored
+            kwargs.setdefault(
+                "preexec_fn",
+                lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)],
+            )
+            procs.append(
+                subprocess.Popen(
+                    [sys.executable, "-c", STOP_DRIVER, *map(str, args)],
+                    cwd=Path(__file__).parent.parent,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    **kwargs,
+                )
+            )
+            return procs[0]
+
+        yield start
+        for p in procs:
+            p.kill()
+            p.communicate()
+
+    @staticmethod
+    def _wait_for(condition):
+        deadline = time.monotonic() + 15
+        while not condition():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+
+    @staticmethod
+    def _suspended(pids):
+        return [pid for pid in pids if thrash_protect.ProcessSelector().readStat(pid).state == "T"]
+
+    def _wait_for_freeze(self, victims, tmp_path):
+        self._wait_for((tmp_path / "state.cgroups").exists)
+        self._wait_for(lambda: self._suspended(victims) == victims[:3])
+        assert (tmp_path / "cgroup" / "cgroup.freeze").read_text() == "1"
+
+    def _finish(self, daemon, victims, tmp_path, status=0):
+        _, err = daemon.communicate(timeout=15)
+        assert daemon.returncode == status, err
+        self._wait_for(lambda: not self._suspended(victims))
+        cgroup_freeze = tmp_path / "cgroup" / "cgroup.freeze"
+        assert not cgroup_freeze.exists() or cgroup_freeze.read_text() == "0"
+        assert not (tmp_path / "state").exists()
+        assert not (tmp_path / "state.cgroups").exists()
+
+    @pytest.mark.parametrize("signum, status", [(signal.SIGTERM, 0), (signal.SIGINT, 130), (signal.SIGHUP, 129)])
+    def test_stop_during_a_freeze(self, start, victims, tmp_path, signum, status):
+        daemon = start()
+        self._wait_for_freeze(victims, tmp_path)
+        daemon.send_signal(signum)
+        self._finish(daemon, victims, tmp_path, status)
+
+    @pytest.mark.parametrize("signal_at", ["SIGSTOP", "log", "SIGCONT"])
+    def test_stop_at_any_point(self, start, victims, tmp_path, signal_at):
+        """The signal comes after the first SIGSTOP, before its bookkeeping; between
+        the log entry and the state file; or after every SIGCONT, those of the
+        cleanup included."""
+        self._finish(start(signal_at), victims, tmp_path)
+
+    @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP])
+    def test_an_ignored_signal_stays_ignored(self, start, victims, tmp_path, signum):
+        """A shell script starts its background jobs without SIGINT, nohup without SIGHUP."""
+        daemon = start(preexec_fn=lambda: signal.signal(signum, signal.SIG_IGN))
+        self._wait_for_freeze(victims, tmp_path)
+        daemon.send_signal(signum)
+        time.sleep(0.3)
+        assert daemon.poll() is None
+        daemon.terminate()
+        self._finish(daemon, victims, tmp_path)
+
+    @pytest.mark.parametrize("kind", ["chain", "group", "fork bomb"])
+    def test_a_stop_ends_the_freeze(self, kind):
+        """Without the pause between them, the shell would see its job stop."""
+        tp = thrash_protect._tp
+        pids = (100, 400, 401)
+        if kind == "group":
+            pids = thrash_protect.ProcessGroupPids(pids)
+            pids.paced = 1
+        elif kind == "fork bomb":
+            pids = thrash_protect.ForkBombPids(pids)
+
+        def stop(pid, sig):
+            tp.stop_signal = signal.SIGTERM
+
+        with (
+            patch("thrash_protect.kill", side_effect=stop) as kill,
+            patch("thrash_protect.should_use_cgroup_freeze", return_value=None),
+            patch("thrash_protect.stop_descendants", return_value=[]) as stop_descendants,
+            patch("thrash_protect.log_frozen"),
+            patch("thrash_protect._update_frozen_pid_file"),
+            patch("thrash_protect.unlink"),
+        ):
+            tp.freeze_something(pids)
+            assert [c.args for c in kill.call_args_list] == [(100, signal.SIGSTOP)]
+            stop_descendants.assert_not_called()
+            kill.reset_mock()
+            tp.cleanup()
+            assert (100, signal.SIGCONT) in [c.args for c in kill.call_args_list]
+
+    def test_nothing_is_frozen_once_a_stop_is_requested(self):
+        """The signal may come while the processes are scanned."""
+        thrash_protect._tp.stop_signal = signal.SIGTERM
+        with (
+            patch("thrash_protect.kill") as kill,
+            patch("thrash_protect.freeze_cgroup") as freeze_cgroup,
+            patch("thrash_protect.log_frozen"),
+        ):
+            assert thrash_protect.freeze_something((100, 400)) == ()
+        kill.assert_not_called()
+        freeze_cgroup.assert_not_called()
+
+    def test_a_hanging_ps_is_given_up(self, tmp_path, monkeypatch):
+        """It would hold up the stop, and everything else."""
+        ps = tmp_path / "ps"
+        ps.write_text("#!/bin/sh\nexec sleep 10\n")
+        ps.chmod(0o755)
+        monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+        start = time.monotonic()
+        assert thrash_protect.get_process_info(100) == "problem fetching process information"
+        assert time.monotonic() - start < 5

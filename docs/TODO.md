@@ -239,19 +239,6 @@ Suspending a child process causes side-effects for the parent sometimes (notably
 
 **Possible approach**: Always freeze the parent process before suspending a child (possibly recursively, but never freezing PID 1).  Needs more research and testing.
 
-### Resume everything on SIGTERM
-
-There is no SIGTERM handler, so `systemctl stop thrash-protect` (or a plain
-`kill`) ends the daemon without the cleanup in `main()`, and leaves suspended
-processes and frozen cgroups as they are.  The next start resumes them from
-the state file, which hides it, but nothing does when the daemon stays
-stopped, is uninstalled, or comes back with another `--state-file`.
-
-A handler that raises `SystemExit` in the main loop is enough for `cleanup()`
-to run.  To check: a stop during a freeze resumes everything and removes both
-state files, and a stop in the middle of freezing a process group does not
-leave some of it out.  The workaround in INSTALL.md, "Monitoring", can go then.
-
 ## Medium Priority
 
 ### Swap product threshold refactoring
