@@ -405,12 +405,6 @@ it's *really* needed.
 
 Some things that SHOULD be fixed before 1.0 is released:
 
--  Support configuration through command line switches as well as through
-   a config file.  Fix official usage documentation to be availabe at --help.
-
--  Recovery on restart (read status file and resume any suspended
-   processes)
-
 -  Clean up logging and error handling properly - logging should be done
    through the logging module. Separate error log?
 
