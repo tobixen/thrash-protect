@@ -77,10 +77,14 @@ CONFIG_SEARCH_PATHS = [
     "/etc/thrash-protect.conf",
 ]
 
-# Static whitelist - processes that should always be protected
+# Static whitelist - processes that should always be protected.  Matched exactly
+# against the kernel's process name, which is cut at 15 characters and may be
+# set by the program itself.
 STATIC_WHITELIST = [
     # SSH/terminals
     "sshd",
+    "sshd-session",  # OpenSSH 9.8+: one per connection
+    "sshd-auth",  # OpenSSH 10+: while logging in
     "ssh",
     "xterm",
     "rxvt",
@@ -92,15 +96,19 @@ STATIC_WHITELIST = [
     "screen",
     "SCREEN",
     "tmux",
+    "tmux: server",
+    "tmux: client",
     # X11
     "xinit",
     "X",
     "Xorg",
     "Xorg.bin",
+    "Xwayland",
     # Wayland compositors
     "sway",
     "wayfire",
     "hyprland",
+    "Hyprland",
     # Window managers
     "spectrwm",
     "i3",
@@ -122,6 +130,8 @@ STATIC_WHITELIST = [
     "dbus-broker",
     # System
     "systemd-journal",
+    "systemd-logind",
+    "polkitd",
     "dbus-daemon",
     "kthreadd",
     "login",

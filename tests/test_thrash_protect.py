@@ -505,6 +505,27 @@ class TestConfigurationSystem:
         assert "login" in thrash_protect.STATIC_WHITELIST
         assert "supervisord" in thrash_protect.STATIC_WHITELIST
 
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "sshd-session",
+            "sshd-auth",
+            "tmux: server",
+            "tmux: client",
+            "Hyprland",
+            "Xwayland",
+            "systemd-logind",
+            "polkitd",
+        ],
+    )
+    def test_static_whitelist_has_names_seen_on_modern_systems(self, name):
+        """The match is exact, so "sshd" and "tmux" cover none of these."""
+        assert name in thrash_protect.STATIC_WHITELIST
+
+    def test_static_whitelist_names_fit_the_kernel_limit(self):
+        """The kernel cuts process names at 15 characters; a longer entry never matches."""
+        assert [n for n in thrash_protect.STATIC_WHITELIST if len(n) > 15] == []
+
     def test_get_default_jobctrllist(self):
         """Test get_default_jobctrllist() includes shells and sudo."""
         with patch("thrash_protect.get_shells_from_etc", return_value=["bash", "zsh"]):

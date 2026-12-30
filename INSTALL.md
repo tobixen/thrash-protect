@@ -109,7 +109,7 @@ Run `thrash-protect --help` for all available options:
 ```
 thrash-protect --interval=1.0 --debug
 thrash-protect --config=/etc/thrash-protect.yaml
-thrash-protect --cmd-whitelist sshd bash tmux
+thrash-protect --cmd-whitelist sshd sshd-session bash "tmux: server"
 ```
 
 Key options:
@@ -117,7 +117,9 @@ Key options:
 * `--debug`, `--debug-logging` - Enable debug logging to stderr
 * `--interval SECONDS` - Sleep interval between checks (default: 0.5)
 * `--swap-page-threshold N` - Number of swap pages to trigger action (default: 4)
-* `--cmd-whitelist CMD [CMD ...]` - Processes to protect from suspension
+* `--cmd-whitelist CMD [CMD ...]` - Processes to protect from suspension (replaces the
+  default list; names with a space, like `tmux: server`, cannot be given in the
+  environment variable or a `.conf` file)
 * `--cmd-blacklist CMD [CMD ...]` - Processes to prioritize for suspension
 * `--cmd-jobctrllist CMD [CMD ...]` - Processes with job control (suspend parent too)
 

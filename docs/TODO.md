@@ -333,35 +333,6 @@ This would allow:
 - Better separation of concerns
 - Easier testing
 
-### Review Process Whitelist
-
-The default `cmd_whitelist` may need updating for modern systems:
-```python
-[
-    "sshd",
-    "bash",
-    "xinit",
-    "X",
-    "spectrwm",
-    "screen",
-    "SCREEN",
-    "mutt",
-    "ssh",
-    "xterm",
-    "rxvt",
-    "urxvt",
-    "Xorg.bin",
-    "Xorg",
-    "systemd-journal",
-]
-```
-
-Consider adding:
-- `systemd`
-- `dbus-daemon`
-- `polkitd`
-- Common container runtimes
-
 ## Completed
 
 - ✅ Hold OOM-driven freezes past the swap-based all-clear (`--oom-hold-ticks`)

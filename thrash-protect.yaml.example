@@ -15,15 +15,18 @@ thrash-protect:
 
   # Processes to protect from suspension
   # By default, includes shells from /etc/shells plus common terminals/WMs
+  # Setting this replaces that list.
   # cmd_whitelist:
   #   - sshd
+  #   - sshd-session
   #   - bash
   #   - zsh
   #   - xinit
   #   - X
   #   - Xorg
   #   - sway
-  #   - tmux
+  #   - "tmux: server"
+  #   - "tmux: client"
   #   - screen
   #   - foot
   #   - alacritty

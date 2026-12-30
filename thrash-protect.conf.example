@@ -14,7 +14,9 @@ interval = 0.5
 
 # Processes to protect from suspension (space-separated)
 # By default, includes shells from /etc/shells plus common terminals/WMs
-# cmd_whitelist = sshd bash zsh xinit X Xorg sway tmux screen foot alacritty
+# Setting this replaces that list.  The names of tmux ("tmux: server") hold a
+# space, which this format cannot express: use a YAML file for those.
+# cmd_whitelist = sshd sshd-session bash zsh xinit X Xorg sway screen foot alacritty
 
 # Processes to prioritize for suspension (space-separated)
 # cmd_blacklist =

@@ -28,6 +28,7 @@ in
         interval = 0.5;
         cmd_whitelist = [
           "sshd"
+          "sshd-session"
           "bash"
         ];
       };

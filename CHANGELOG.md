@@ -235,6 +235,11 @@ something is suspended, is still logged.
 `/proc/vmstat` is now read once per interval instead of three times, the
 parsed counters being shared by the page-fault, swap and refault checks.
 
+The default whitelist now covers `sshd-session` and `sshd-auth` (the
+per-connection processes of newer OpenSSH), the tmux server and clients,
+Hyprland, Xwayland, `systemd-logind` and `polkitd`.  Names are matched exactly,
+so the existing `sshd`, `tmux` and `hyprland` did not protect these.
+
 ### Removed
 
 The `ubuntu` Makefile target.  It needed debhelper and took its version from
