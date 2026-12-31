@@ -197,6 +197,13 @@ but could miss a process being suspended at that very moment.
 
 ### Changed
 
+Shells doing job control are recognised by what they do, whatever their name
+(https://github.com/tobixen/thrash-protect/issues/12).  They are suspended
+along with the process they run, since they would otherwise take the terminal
+back.  A shell that only runs a script is normally no longer suspended for the
+sake of its children.  `--cmd-jobctrllist` now defaults to sudo alone; names given
+there are suspended along with their children, as before.
+
 Informational messages are now logged by default.  Without `--diagnostic` the
 log level used to be left at warning, so a default install never logged
 suspending or resuming a process (other than to its own log file), nor the OOM

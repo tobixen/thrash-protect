@@ -34,11 +34,9 @@ thrash-protect:
   # Processes to prioritize for suspension
   # cmd_blacklist: []
 
-  # Processes with job control - suspend parent too
-  # By default, includes shells from /etc/shells plus sudo
+  # Processes to suspend along with their children.  Shells doing job
+  # control are recognised without being listed.
   # cmd_jobctrllist:
-  #   - bash
-  #   - zsh
   #   - sudo
 
   # Score multiplier for blacklisted processes (default: 16)

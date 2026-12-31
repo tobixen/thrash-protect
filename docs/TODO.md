@@ -217,9 +217,26 @@ A box run with full swap on purpose has to set `--oom-floor-pct 0`.
 
 ### Parent Process Freezing / Job Control (GitHub #12)
 
-Suspending a child process causes side-effects for the parent sometimes (notably, bash job control and sudo).  Current workarounds exist (resuming session/group process IDs, freezing parent before child for bash/sudo), but a more general solution is needed.
+Suspending a child process has side effects for some parents, so those are frozen before the child and resumed after it: shells doing job control, recognised in `/proc/PID/stat`, and the names in `cmd_jobctrllist` (sudo).  tmux windows are frozen through their cgroup.
 
-**Possible approach**: Always freeze the parent process before suspending a child (possibly recursively, but never freezing PID 1).  Needs more research and testing.
+**Always freezing the parent is out**, as said on the issue: it would freeze a database server because of one query, and there is no natural place to stop below PID 1.
+
+**Which parents react** was measured on 2026-12-31 (Linux 7.3), by stopping the child of different parents on a pseudo-terminal:
+
+| parent | child in a process group of its own | reaction |
+|---|---|---|
+| bash, interactive | yes | takes the terminal back, prints "Stopped" |
+| zsh, interactive | yes | takes the terminal back, prints "suspended" |
+| `script` | yes, in another session | stops itself |
+| bash running a script | no | none |
+| make, Python `subprocess`, git alias | no | none |
+| Python `subprocess` with `process_group=0` | yes | none |
+
+Not measured: sudo (needs a password), fish, dash.
+
+So a shell reacts when it does job control, and that shows whatever the shell is called: the parent has a controlling terminal, is in the same session as the child, and the child has a different process group.  This is what `checkParents()` tests.  It sometimes freezes a parent that would not have reacted (the last row).  `timeout` in a script is a common case: it moves itself to a process group of its own.  On a desktop with about 300 processes there were two such pairs, both children of waybar.
+
+**Still open**: `script` and other programs that run the child on a terminal of its own are not found, unless they are added to `cmd_jobctrllist`.  How sudo reacts should be measured, to see whether it has to stay on the list.
 
 ## Medium Priority
 
