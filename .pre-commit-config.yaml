@@ -25,7 +25,7 @@ repos:
         stages: [pre-push]
 
   - repo: https://github.com/lycheeverse/lychee
-    rev: lychee-v0.22.0
+    rev: lychee-v0.25.0
     hooks:
       - id: lychee
         args: ["--no-progress", "."]
