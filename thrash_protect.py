@@ -169,11 +169,9 @@ def get_default_whitelist() -> list[str]:
 
 
 def get_default_jobctrllist() -> list[str]:
-    """Shells from /etc/shells plus sudo."""
-    shells = get_shells_from_etc()
-    if "sudo" not in shells:
-        shells.append("sudo")
-    return shells
+    """sudo.  Shells doing job control are recognised without being listed,
+    see ProcessSelector._does_job_control()."""
+    return ["sudo"]
 
 
 def _parse_bool(value: bool | int | str) -> bool:
@@ -609,7 +607,7 @@ Example usage:
         dest="cmd_jobctrllist",
         nargs="+",
         metavar="CMD",
-        help="Processes with job control (suspend parent too)",
+        help="Processes to suspend along with their children, besides job control shells (default: sudo)",
     )
 
     # Scoring options
@@ -2152,9 +2150,13 @@ class ProcessSelector:
                 return True
         return False
 
-    ## pgrp and cmajflt (major faults of reaped children) are only used by
-    ## ProcessGroupProcessSelector
-    procstat = namedtuple("procstat", ("cmd", "state", "majflt", "ppid", "pgrp", "cmajflt"), defaults=(0, 0))
+    ## cmajflt (major faults of reaped children) is only used by
+    ## ProcessGroupProcessSelector, session and tty_nr only by checkParents()
+    procstat = namedtuple(
+        "procstat",
+        ("cmd", "state", "majflt", "ppid", "pgrp", "cmajflt", "session", "tty_nr"),
+        defaults=(0, 0, 0, 0),
+    )
 
     def readStat(self, sfn: int | str) -> ProcessSelector.procstat | None:
         try:
@@ -2177,7 +2179,24 @@ class ProcessSelector:
             stats_tx = stats_tx[1].rsplit(")", 1)
             stats.append(stats_tx[0])
             stats.extend(stats_tx[1].split(" ")[1:])
-        return self.procstat(stats[1], stats[2], int(stats[11]), int(stats[3]), int(stats[4]), int(stats[12]))
+        return self.procstat(
+            stats[1],
+            stats[2],
+            int(stats[11]),
+            int(stats[3]),
+            int(stats[4]),
+            int(stats[12]),
+            int(stats[5]),
+            int(stats[6]),
+        )
+
+    @staticmethod
+    def _does_job_control(parent: ProcessSelector.procstat, child: ProcessSelector.procstat) -> bool:
+        """Whether parent looks like a shell doing job control on child: it
+        has a terminal, and has put the child in a process group of its own
+        in the same session.  A shell running a script doesn't, and neither
+        does it react when the child stops."""
+        return parent.tty_nr != 0 and parent.session == child.session and parent.pgrp != child.pgrp
 
     def checkParents(self, pid: int, ppid: int | None = None) -> tuple[int, ...]:
         """
@@ -2187,27 +2206,31 @@ class ProcessSelector:
 
         If a process running under an interactive bash session gets
         suspended, the bash job control kicks in and causes havoc.
-        Hence, we should check if the cmd of the parent process is
-        'bash'.
+        Hence, we should check if the parent does job control, or is
+        listed in cmd_jobctrllist (sudo).
 
         The walk is iterative and stops after MAX_JOBCTRL_CHAIN parents:
-        a runaway recursive shell script can nest thousands of shells.
-        Freezing the innermost ones stops the chain from growing.  The
-        shell right above the cut does see its child stop, but that deep
-        in a chain it is a script rather than an interactive shell.
+        a runaway recursive script can nest thousands of shells, with job
+        control as well if it uses `set -m`.  Freezing the innermost ones
+        stops the chain from growing.  The shell right above the cut does
+        see its child stop, but that deep in a chain it is not one that
+        somebody is typing in.
         """
+        stats = self.readStat(pid)
+        if not stats:
+            return ()
         if ppid is None:
-            stats = self.readStat(pid)
-            if not stats:
-                return ()
             ppid = stats.ppid
         chain = [pid]
         while ppid > 1 and len(chain) <= MAX_JOBCTRL_CHAIN and ppid not in chain:
             pstats = self.readStat(ppid)
             # Strip leading '-' from login shells (e.g., '-bash' -> 'bash')
-            if not pstats or pstats.cmd.lstrip("-") not in config.cmd_jobctrllist:
+            if not pstats:
+                break
+            if pstats.cmd.lstrip("-") not in config.cmd_jobctrllist and not self._does_job_control(pstats, stats):
                 break
             chain.append(ppid)
+            stats = pstats
             ppid = pstats.ppid
         return tuple(reversed(chain))
 
@@ -2771,6 +2794,8 @@ class ProcessGroupProcessSelector(ProcessSelector):
         ## whether scan() has sampled since the last update(), in which case
         ## update() leaves it for this tick
         self.scanned: bool = False
+        ## read here, as reading a file during a thrash may wait for the disk
+        self.shells = frozenset(get_shells_from_etc())
 
     def update(self, prev: SystemState, cur: SystemState) -> None:
         scanned, self.scanned = self.scanned, False
@@ -2851,6 +2876,7 @@ class ProcessGroupProcessSelector(ProcessSelector):
         floor = config.swap_page_threshold * max(1.0, age / config.interval)
         ## (rank, weighted faults) of each group above the share
         passing: dict[int, tuple[float, float]] = {}
+        shell_names = self.shells.union(config.cmd_jobctrllist)
         for pgrp, members in groups.items():
             raw = group_faults[pgrp]
             if pgrp <= 0 or raw <= floor:
@@ -2859,11 +2885,10 @@ class ProcessGroupProcessSelector(ProcessSelector):
                 continue
             weighted = float(raw)
             ## A whitelisted member (the window manager, the session) weights
-            ## the whole group down.  Job-control shells don't count: they are
+            ## the whole group down.  Shells and sudo don't count: they are
             ## whitelisted, but `bash script.sh` or `sh -c` is a job like any.
             if any(
-                stats.cmd in config.cmd_whitelist and stats.cmd.lstrip("-") not in config.cmd_jobctrllist
-                for _, stats in members
+                stats.cmd in config.cmd_whitelist and stats.cmd.lstrip("-") not in shell_names for _, stats in members
             ):
                 weighted /= config.whitelist_score_divider
             ## the rest of the box is not reweighted for this group's sake

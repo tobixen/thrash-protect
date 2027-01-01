@@ -21,9 +21,9 @@ interval = 0.5
 # Processes to prioritize for suspension (space-separated)
 # cmd_blacklist =
 
-# Processes with job control - suspend parent too (space-separated)
-# By default, includes shells from /etc/shells plus sudo
-# cmd_jobctrllist = bash zsh sudo
+# Processes to suspend along with their children (space-separated).  Shells
+# doing job control are recognised without being listed.
+# cmd_jobctrllist = sudo
 
 # Score multiplier for blacklisted processes (default: 16)
 blacklist_score_multiplier = 16

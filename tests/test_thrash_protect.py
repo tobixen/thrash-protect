@@ -6,6 +6,8 @@ import inspect
 import json
 import logging
 import os
+import pty
+import shutil
 import signal
 import subprocess
 import sys
@@ -191,11 +193,10 @@ class TestUnitTest:
         assert thrash_protect.ProcessSelector().checkParents(10, 9) == (9, 10)
 
     def test_check_parents_login_shell(self):
-        """Test that login shells with '-' prefix are detected correctly."""
-        # Login shells have a '-' prefix (e.g., '-bash' instead of 'bash')
+        """Login shells have a '-' prefix (e.g., '-bash' instead of 'bash')."""
         login_shell_files = {
-            "/proc/100/stat": b"100 (claude) S 99 100 100 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
-            "/proc/99/stat": b"99 (-bash) S 1 99 99 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
+            "/proc/100/stat": b"100 (claude) S 99 100 99 34823 100 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
+            "/proc/99/stat": b"99 (-bash) S 1 99 99 34823 100 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
         }
         with patch("thrash_protect.open", new=FileMockup(login_shell_files).open):
             # The parent shell is '-bash' (login shell), should still be detected
@@ -203,18 +204,98 @@ class TestUnitTest:
             assert result == (99, 100), f"Expected (99, 100), got {result}"
 
     @staticmethod
+    def _chain(pid, procs, **config):
+        """checkParents(pid), with procs as {pid: (cmd, ppid, pgrp, session, tty)}"""
+        config.setdefault("cmd_jobctrllist", ["sudo"])
+        files = {
+            "/proc/%d/stat" % p: b"%d (%s) S %d %d %d %d -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+            % (p, cmd.encode(), ppid, pgrp, session, tty)
+            for p, (cmd, ppid, pgrp, session, tty) in procs.items()
+        }
+        with patch.multiple(thrash_protect.config, **config):
+            with patch("thrash_protect.open", new=FileMockup(files).open):
+                return thrash_protect.ProcessSelector().checkParents(pid)
+
+    def test_check_parents_job_control_by_any_name(self):
+        """A job control shell is found by what it does, not by its name."""
+        procs = {99: ("mysh", 1, 99, 99, 34823), 100: ("cat", 99, 100, 99, 34823)}
+        assert self._chain(100, procs) == (99, 100)
+
+    def test_check_parents_shell_running_a_script(self):
+        """A shell that runs a script has its children in its own process
+        group, and doesn't react when one of them stops."""
+        procs = {
+            98: ("bash", 1, 98, 98, 34823),
+            99: ("bash", 98, 99, 98, 34823),
+            100: ("cat", 99, 99, 98, 34823),
+        }
+        assert self._chain(100, procs) == (100,)
+        assert self._chain(99, procs) == (98, 99)
+
+    @pytest.mark.parametrize(
+        "parent",
+        [
+            pytest.param(("daemon", 1, 99, 99, 0), id="no terminal"),
+            pytest.param(("bash", 1, 99, 98, 34823), id="another session"),
+        ],
+    )
+    def test_check_parents_without_job_control(self, parent):
+        procs = {99: parent, 100: ("cat", 99, 100, 99, parent[4])}
+        assert self._chain(100, procs) == (100,)
+
+    def test_check_parents_listed_name(self):
+        """sudo may run the command in another session, so it goes by name;
+        the shell above it is found as usual."""
+        procs = {
+            98: ("bash", 1, 98, 98, 34823),
+            99: ("sudo", 98, 99, 98, 34823),
+            100: ("cat", 99, 100, 100, 34824),
+        }
+        assert self._chain(100, procs) == (98, 99, 100)
+        assert self._chain(100, procs, cmd_jobctrllist=[]) == (100,)
+
+    def test_check_parents_real_shell(self, tmp_path):
+        """An interactive bash under another name, on a real terminal."""
+        bash = shutil.which("bash")
+        if not bash:
+            pytest.skip("needs bash")
+        (tmp_path / "mysh").symlink_to(bash)
+        shell, fd = pty.fork()
+        if not shell:
+            os.execv(tmp_path / "mysh", ["mysh", "--norc", "--noprofile", "-i"])
+        try:
+            os.write(fd, b"sleep 60\n")
+            selector = thrash_protect.ProcessSelector()
+            children = Path("/proc/%d/task/%d/children" % (shell, shell))
+            deadline = time.monotonic() + 10
+            child = None
+            while time.monotonic() < deadline:
+                pids = [int(p) for p in children.read_text().split()]
+                child = next((p for p in pids if getattr(selector.readStat(p), "cmd", "") == "sleep"), None)
+                if child:
+                    break
+                time.sleep(0.05)
+            assert child, "the shell did not start sleep"
+            assert selector.readStat(shell).cmd == "mysh"
+            assert selector.checkParents(child) == (shell, child)
+        finally:
+            os.kill(shell, signal.SIGKILL)
+            os.close(fd)
+            os.waitpid(shell, 0)
+
+    @staticmethod
     def _bash_stat(pid, ppid):
-        return b"%d (bash) S %d %d %d 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" % (
+        """Job control shells, nested on one terminal"""
+        return b"%d (bash) S %d %d 1000 34823 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" % (
             pid,
             ppid,
-            pid,
             pid,
         )
 
     def test_check_parents_deep_chain(self):
-        """A runaway recursive shell script builds a chain of thousands of
-        nested bash processes.  Walking it must neither hit Python's
-        recursion limit nor return the whole chain."""
+        """Thousands of nested shells (`bash -i` or `set -m`, run away).
+        Walking them must neither hit Python's recursion limit nor return
+        the whole chain."""
         files = {"/proc/%d/stat" % pid: self._bash_stat(pid, pid - 1) for pid in range(1001, 6001)}
         files["/proc/1000/stat"] = self._bash_stat(1000, 1)
         with patch("thrash_protect.open", new=FileMockup(files).open):
@@ -527,12 +608,8 @@ class TestConfigurationSystem:
         assert [n for n in thrash_protect.STATIC_WHITELIST if len(n) > 15] == []
 
     def test_get_default_jobctrllist(self):
-        """Test get_default_jobctrllist() includes shells and sudo."""
-        with patch("thrash_protect.get_shells_from_etc", return_value=["bash", "zsh"]):
-            jobctrllist = thrash_protect.get_default_jobctrllist()
-            assert "bash" in jobctrllist
-            assert "zsh" in jobctrllist
-            assert "sudo" in jobctrllist
+        """Shells are recognised by their job control, sudo by its name."""
+        assert thrash_protect.get_default_jobctrllist() == ["sudo"]
 
     def test_get_defaults(self):
         """Test get_defaults() returns expected structure."""
@@ -4579,7 +4656,7 @@ class TestProcessGroupSelector:
 
     @staticmethod
     def _init(**kwargs):
-        ## the default job-control list comes from the host's /etc/shells
+        ## these processes have no terminal, so the shell above the job goes by name
         kwargs.setdefault("cmd_jobctrllist", ["bash", "sudo"])
         ## the fault floor follows the swap type, so not the host's
         kwargs.setdefault("storage_type", "hdd")
@@ -4799,6 +4876,21 @@ class TestProcessGroupSelector:
         after = self._after()
         before[400] = after[400] = ("-bash", 100, 400, 5)
         result = self._run(before, after)
+        assert result is not None and 400 in result
+
+    def test_shell_does_not_need_to_be_listed_not_to_weight_it_down(self):
+        """/etc/shells says what a shell is, not cmd_jobctrllist, which holds only sudo by default.
+        It is read once: a read during a thrash may wait for the disk."""
+        self._init(cmd_whitelist=["mysh", "openbox"], cmd_jobctrllist=["sudo"])
+        before = self._before()
+        after = self._after()
+        before[400] = after[400] = ("mysh", 100, 400, 5)
+        with patch("thrash_protect.get_shells_from_etc", return_value=["mysh"]) as get_shells:
+            selector = thrash_protect.ProcessGroupProcessSelector()
+            assert get_shells.call_count == 1
+            self._scan(selector, before)
+            result = self._scan(selector, after)
+            assert get_shells.call_count == 1
         assert result is not None and 400 in result
 
     def test_whitelisted_member_is_not_divided_twice(self):

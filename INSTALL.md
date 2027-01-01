@@ -121,7 +121,8 @@ Key options:
   default list; names with a space, like `tmux: server`, cannot be given in the
   environment variable or a `.conf` file)
 * `--cmd-blacklist CMD [CMD ...]` - Processes to prioritize for suspension
-* `--cmd-jobctrllist CMD [CMD ...]` - Processes with job control (suspend parent too)
+* `--cmd-jobctrllist CMD [CMD ...]` - Processes to suspend along with their children, besides job
+  control shells (default: `sudo`)
 
 ### Config File
 
@@ -150,7 +151,7 @@ still supported for backward compatibility:
 * `THRASH_PROTECT_SWAP_PAGE_THRESHOLD` - Pages to trigger action (default: 4)
 * `THRASH_PROTECT_CMD_WHITELIST` - Space-separated list of protected processes
 * `THRASH_PROTECT_CMD_BLACKLIST` - Space-separated list of processes to prioritize for suspension
-* `THRASH_PROTECT_CMD_JOBCTRLLIST` - Space-separated list of job control processes
+* `THRASH_PROTECT_CMD_JOBCTRLLIST` - Space-separated list of processes to suspend along with their children (default: sudo)
 * `THRASH_PROTECT_BLACKLIST_SCORE_MULTIPLIER` - Score multiplier for blacklisted processes (default: 16)
 * `THRASH_PROTECT_WHITELIST_SCORE_MULTIPLIER` - Score divider for whitelisted processes (default: 64)
 * `THRASH_PROTECT_UNFREEZE_POP_RATIO` - Ratio of stack vs queue pops when unfreezing (default: 5)
@@ -164,15 +165,9 @@ still supported for backward compatibility:
 
 ### Dynamic Defaults
 
-The whitelist and jobctrllist now have dynamic defaults:
-
-* **cmd_whitelist**: Includes all shells from `/etc/shells` plus a static list of common
-  terminals, window managers, desktop environments, and system processes (sshd, tmux,
-  sway, gnome-shell, etc.)
-
-* **cmd_jobctrllist**: Includes all shells from `/etc/shells` plus `sudo`
-
-If `/etc/shells` is not readable, falls back to `bash`, `sh`, `zsh`, `fish`.
+The default whitelist (**cmd_whitelist**) includes all shells from `/etc/shells` plus a static list of common
+terminals, window managers, desktop environments, and system processes (sshd, tmux,
+sway, gnome-shell, etc.)  If `/etc/shells` is not readable, falls back to `bash`, `sh`, `zsh`, `fish`.
 
 ### Configuration Options Reference
 
@@ -183,7 +178,7 @@ If `/etc/shells` is not readable, falls back to `bash`, `sh`, `zsh`, `fish`.
 | `pgmajfault_scan_threshold` | 16 | Page faults before process scan |
 | `cmd_whitelist` | (dynamic) | Processes to protect |
 | `cmd_blacklist` | (empty) | Processes to prioritize for suspension |
-| `cmd_jobctrllist` | (dynamic) | Job control processes |
+| `cmd_jobctrllist` | `sudo` | Processes to suspend along with their children; shells doing job control are recognised without being listed |
 | `blacklist_score_multiplier` | 16 | Score multiplier for blacklisted |
 | `whitelist_score_divider` | 64 | Score divider for whitelisted |
 | `unfreeze_pop_ratio` | 5 | Stack/queue ratio when unfreezing |
